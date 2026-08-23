@@ -36,6 +36,7 @@ from cmo_agent_bridge.operations.models import (
     ReconciliationResult,
     ScenarioTimeCompressionSetArgs,
     StrikeMissionDetails,
+    TerrainBatchArgs,
     UnitAttackContactArgs,
     UnitAddArgs,
     UnitCombatStatusResult,
@@ -54,6 +55,8 @@ EXPECTED_NAMES = {
     "bridge.status",
     "bridge.reconcile",
     "scenario.get",
+    "terrain.point",
+    "terrain.batch",
     "scenario.time_compression.set",
     "side.list",
     "side.losses.get",
@@ -129,11 +132,11 @@ def test_operation_kind_values_are_stable() -> None:
 
 
 def test_registry_surface_is_locked(registry: OperationRegistry) -> None:
-    assert len(registry) == 62
+    assert len(registry) == 64
     assert registry.names == EXPECTED_NAMES
-    assert registry.count(target="cmo") == 58
+    assert registry.count(target="cmo") == 60
     assert registry.count(target="local") == 4
-    assert registry.count(expose_mcp=True) == 54
+    assert registry.count(expose_mcp=True) == 56
     assert registry.hidden_names == {
         "bridge.reconcile",
         "unit.delete",
@@ -412,6 +415,85 @@ def test_unit_discovery_arguments_enforce_page_and_guid_batch_bounds(
     for operation, arguments in invalid_invocations:
         with pytest.raises(ValidationError):
             registry.resolve_invocation(operation, arguments)
+
+
+def test_terrain_query_contracts_are_read_only_bounded_and_ordered(
+    registry: OperationRegistry,
+) -> None:
+    terrain = registry.resolve_invocation(
+        "terrain.batch",
+        {
+            "items": [
+                {"query_id": "a", "latitude": -90.0, "longitude": -180.0},
+                {"query_id": "b", "latitude": 90.0, "longitude": 180.0},
+            ]
+        },
+    )
+    assert terrain.effective_class is OperationClass.READ
+    assert isinstance(terrain.public_arguments, TerrainBatchArgs)
+    assert [item.query_id for item in terrain.public_arguments.items] == ["a", "b"]
+
+    for operation in ("terrain.point", "terrain.batch"):
+        assert registry.resolve(operation).base_class is OperationClass.READ
+        assert registry.resolve(operation).confirmation_required is False
+
+    invalid_invocations: tuple[tuple[str, dict[str, object]], ...] = (
+        ("terrain.point", {"latitude": 90.01, "longitude": 0.0}),
+        ("terrain.point", {"latitude": 0.0, "longitude": -180.01}),
+        (
+            "terrain.batch",
+            {
+                "items": [
+                    {"query_id": "same", "latitude": 27.0, "longitude": 10.0},
+                    {"query_id": "same", "latitude": 28.0, "longitude": 11.0},
+                ]
+            },
+        ),
+        ("terrain.batch", {"items": []}),
+        (
+            "terrain.batch",
+            {"items": [{"query_id": "q" * 129, "latitude": 27.0, "longitude": 10.0}]},
+        ),
+    )
+    for operation, arguments in invalid_invocations:
+        with pytest.raises(ValidationError):
+            registry.resolve_invocation(operation, arguments)
+
+
+@pytest.mark.parametrize(
+    ("query_id", "valid", "error_match"),
+    [
+        ("q" * 128, True, None),
+        ("q" * 129, False, "at most 128 characters"),
+        ("\u00e9" * 64, True, None),
+        ("\u00e9" * 65, False, "128 UTF-8 bytes"),
+    ],
+)
+def test_spatial_query_id_limit_uses_utf8_bytes(
+    registry: OperationRegistry,
+    query_id: str,
+    valid: bool,
+    error_match: str | None,
+) -> None:
+    arguments = {
+        "items": [{"query_id": query_id, "latitude": 27.0, "longitude": 10.0}]
+    }
+
+    if valid:
+        registry.resolve_invocation("terrain.batch", arguments)
+    else:
+        assert error_match is not None
+        with pytest.raises(ValidationError, match=error_match):
+            registry.resolve_invocation("terrain.batch", arguments)
+
+
+def test_spatial_query_batch_limit_is_strict(registry: OperationRegistry) -> None:
+    items = [
+        {"query_id": f"point-{index}", "latitude": 27.0, "longitude": 10.0}
+        for index in range(101)
+    ]
+    with pytest.raises(ValidationError):
+        registry.resolve_invocation("terrain.batch", {"items": items})
 
 
 def test_projection_uses_documented_result_field_names(registry: OperationRegistry) -> None:
@@ -1636,5 +1718,5 @@ def test_generated_manifest_is_canonical_and_complete() -> None:
         raw, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
     ).encode()
     assert MANIFEST_SHA256 == hashlib.sha256(canonical).hexdigest()
-    assert len(OPERATIONS) == 62
+    assert len(OPERATIONS) == 64
     assert {entry["name"] for entry in OPERATIONS} == EXPECTED_NAMES
