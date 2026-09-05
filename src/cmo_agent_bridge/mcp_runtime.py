@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -25,6 +26,7 @@ from cmo_agent_bridge.application.queue_models import (
     QueuedOperationStatus,
 )
 from cmo_agent_bridge.bootstrap import (
+    END_ACTION_SCRIPT,
     POLL_ACTION_SCRIPT,
     ApplicationRuntime,
     PreparedBridge,
@@ -49,7 +51,15 @@ from cmo_agent_bridge.operations.models import (
     ScenarioScoringThresholds,
 )
 from cmo_agent_bridge.operations.registry import OPERATION_REGISTRY
-from cmo_agent_bridge.runtime_bundle import create_runtime_snapshot, render_dispatcher
+from cmo_agent_bridge.runtime_bundle import (
+    create_runtime_snapshot,
+    render_dispatcher,
+    render_end_capture_entrypoint,
+)
+from cmo_agent_bridge.scenario_end_report import (
+    ScenarioEndReportResult,
+    read_scenario_end_report,
+)
 from cmo_agent_bridge.scenario_context import (
     ScenarioContext,
     ScenarioContextReader,
@@ -74,6 +84,7 @@ _ERROR_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(
 )
 RuntimeState = Literal["ready", "unconfigured", "not_prepared", "error"]
 _T = TypeVar("_T")
+_LOGGER = logging.getLogger(__name__)
 _TERMINAL_QUEUE_STATES = frozenset(
     {
         OperationQueueState.COMPLETED,
@@ -101,9 +112,7 @@ def _active_quarantine_barrier_error(
                     "operation": item.operation,
                     "operation_class": item.operation_class.value,
                     "host_request_state": item.host_request_state.value,
-                    "queue_state": (
-                        None if item.queue_state is None else item.queue_state.value
-                    ),
+                    "queue_state": (None if item.queue_state is None else item.queue_state.value),
                     "source": item.source,
                     "sequence": item.sequence,
                 }
@@ -127,8 +136,7 @@ def _terminal_request_failure_error(
     failed = tuple(
         item
         for item in requests
-        if item.state in _TERMINAL_QUEUE_STATES
-        and item.state not in _SUCCESSFUL_QUEUE_STATES
+        if item.state in _TERMINAL_QUEUE_STATES and item.state not in _SUCCESSFUL_QUEUE_STATES
     )
     if not failed:
         return None
@@ -166,6 +174,7 @@ class McpBridgeDiagnostic(BaseModel):
     error_code: str | None
     error_message: str | None
     required_next_action: str
+    end_capture_lua_action: str = END_ACTION_SCRIPT
 
 
 class McpBridgePrepareResult(BaseModel):
@@ -180,6 +189,8 @@ class McpBridgePrepareResult(BaseModel):
     poll_path: str
     lua_action: str
     next_step: str
+    end_capture_lua_action: str = END_ACTION_SCRIPT
+    end_capture_trigger: Literal["ScenEnded"] = "ScenEnded"
 
 
 class McpTimeState(BaseModel):
@@ -370,6 +381,15 @@ def diagnose_bridge(
             dispatcher_path.is_file()
             and dispatcher_path.read_bytes() == render_dispatcher(snapshot)
         )
+        end_path = paths.lua_root / "on_scenario_ended.lua"
+        dispatcher_ready = (
+            dispatcher_ready
+            and end_path.is_file()
+            and (
+                end_path.read_bytes()
+                == render_end_capture_entrypoint(snapshot, str(paths.import_export))
+            )
+        )
         inbox_ready = paths.inbox.parent.is_dir()
     except OSError as error:
         return McpBridgeDiagnostic(
@@ -421,8 +441,9 @@ def diagnose_bridge(
         error_code=None,
         error_message=None,
         required_next_action=(
-            "Call cmo_bridge_status. If CMO does not respond, mount or repair the polling event "
-            "using lua_action."
+            "For an ongoing run, call cmo_bridge_status; if CMO does not respond, mount or "
+            "repair the polling event using lua_action. For a known-ended bound run, call "
+            "cmo_scenario_end_report_get without a new handshake or releasing time."
         ),
     )
 
@@ -438,8 +459,10 @@ def _prepare_result(prepared: PreparedBridge) -> McpBridgePrepareResult:
         poll_path=str(prepared.poll_path),
         lua_action=POLL_ACTION_SCRIPT,
         next_step=(
-            "Mount lua_action on a repeatable CMO event with a Regular Time trigger, then call "
-            "cmo_bridge_status."
+            "Mount lua_action on a repeatable Regular Time event, and end_capture_lua_action "
+            "on a separate active, non-repeatable ScenEnded event (100% probability, no "
+            "conditions). For an ongoing run, then call cmo_bridge_status. For a known-ended "
+            "bound run use cmo_scenario_end_report_get without a new handshake."
         ),
     )
 
@@ -461,8 +484,10 @@ def _runtime_result(runtime: ApplicationRuntime) -> McpBridgePrepareResult:
         poll_path=str(runtime.paths.lua_root / "poll.lua"),
         lua_action=POLL_ACTION_SCRIPT,
         next_step=(
-            "Mount lua_action on a repeatable CMO event with a Regular Time trigger, then call "
-            "cmo_bridge_status."
+            "Mount lua_action on a repeatable Regular Time event, and end_capture_lua_action "
+            "on a separate active, non-repeatable ScenEnded event (100% probability, no "
+            "conditions). For an ongoing run, then call cmo_bridge_status. For a known-ended "
+            "bound run use cmo_scenario_end_report_get without a new handshake."
         ),
     )
 
@@ -687,6 +712,11 @@ class McpRuntimeManager:
                 ) from error
             # UI Automation is an advisory state probe. If it is unavailable, preserve the
             # existing bridge path, but keep the coordination locks held through publication.
+            _LOGGER.warning(
+                "CMO UI preflight unavailable; continuing Lua operation=%s; error=%s",
+                operation,
+                error.to_payload(),
+            )
             return
 
         if observed.state is not SimulationRunState.PAUSED:
@@ -765,9 +795,15 @@ class McpRuntimeManager:
             timeout_seconds=timeout_seconds,
         )
 
-    async def queue_list(self, limit: int | None = None) -> QueuedOperationList:
+    async def queue_list(
+        self,
+        limit: int | None = 50,
+        *,
+        states: frozenset[OperationQueueState] | None = None,
+        cursor: int | None = None,
+    ) -> QueuedOperationList:
         runtime = await self._ensure_runtime()
-        return runtime.queue_service.list(limit=limit)
+        return runtime.queue_service.list(limit=limit, states=states, cursor=cursor)
 
     async def queue_cancel(self, request_id: UUID) -> CancelQueuedOperationResult:
         runtime = await self._ensure_runtime()
@@ -829,19 +865,40 @@ class McpRuntimeManager:
         async with self._ui_gate:
             async with self._new_ui_lock(runtime):
                 controller = self._require_ui_controller()
-                before_raw = await controller.get_state()
-                current = before_raw
-                if target_state is SimulationRunState.PAUSED:
-                    if current.state is SimulationRunState.RUNNING:
-                        current = await controller.pause()
-                    if target_rate is not None and current.rate is not target_rate:
-                        current = await controller.set_rate(target_rate)
-                else:
-                    if current.state is SimulationRunState.PAUSED:
-                        current = await controller.resume(target_rate)
-                    elif target_rate is not None and current.rate is not target_rate:
-                        current = await controller.set_rate(target_rate)
-                after_raw = await controller.get_state()
+                phase = "pre_read"
+                mutation_completed = False
+                try:
+                    before_raw = await controller.get_state()
+                    current = before_raw
+                    if target_state is SimulationRunState.PAUSED:
+                        if current.state is SimulationRunState.RUNNING:
+                            phase = "pause"
+                            current = await controller.pause()
+                            mutation_completed = True
+                        if target_rate is not None and current.rate is not target_rate:
+                            phase = "set_rate"
+                            current = await controller.set_rate(target_rate)
+                            mutation_completed = True
+                    else:
+                        if current.state is SimulationRunState.PAUSED:
+                            phase = "resume"
+                            current = await controller.resume(target_rate)
+                            mutation_completed = True
+                        elif target_rate is not None and current.rate is not target_rate:
+                            phase = "set_rate"
+                            current = await controller.set_rate(target_rate)
+                            mutation_completed = True
+                except BridgeError as error:
+                    details = error.details.copy()
+                    details["time_set_phase"] = phase
+                    details["prior_mutation_verified"] = mutation_completed
+                    details["action_may_have_applied"] = mutation_completed or (
+                        phase != "pre_read" and details.get("action_may_have_applied", True)
+                    )
+                    raise BridgeError(error.code, error.message, details) from error
+                # Every controller mutation already returns a verified snapshot. Re-reading
+                # would launch another helper and introduce another failure after success.
+                after_raw = current
                 if after_raw.state is not target_state or (
                     target_rate is not None and after_raw.rate is not target_rate
                 ):
@@ -855,6 +912,8 @@ class McpRuntimeManager:
                             ),
                             "observed_state": after_raw.state.value,
                             "observed_rate_code": after_raw.rate.value,
+                            "time_set_phase": "verify_result",
+                            "action_may_have_applied": mutation_completed,
                         },
                     )
                 before = _time_state(before_raw)
@@ -955,9 +1014,7 @@ class McpRuntimeManager:
                         pending[0].request_id,
                         timeout_seconds=min(timeout, 1.0),
                     )
-                release_statuses = tuple(
-                    runtime.queue_service.get(request_id=item) for item in ids
-                )
+                release_statuses = tuple(runtime.queue_service.get(request_id=item) for item in ids)
                 release_barriers = runtime.queue_service.active_quarantine_barriers()
                 if release_barriers:
                     return self._unreleased_pulse_barrier_result(
@@ -1145,6 +1202,17 @@ class McpRuntimeManager:
             context=context,
             status="partial" if partial else "available",
             warnings=warnings,
+        )
+
+    async def scenario_end_report_get(self) -> ScenarioEndReportResult:
+        runtime = await self._ensure_runtime()
+        # No UI helper, Lua read, status handshake, or queue work. The stored
+        # activation identifies the report even when the scenario has ended.
+        session = SessionStore(StateDatabase(runtime.paths.sqlite_file)).load(
+            runtime.paths.root_key,
+        )
+        return await asyncio.to_thread(
+            read_scenario_end_report, runtime.paths.import_export, session
         )
 
     async def _live_scenario(self, runtime: ApplicationRuntime) -> ScenarioResult:

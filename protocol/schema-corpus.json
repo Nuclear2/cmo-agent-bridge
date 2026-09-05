@@ -1006,6 +1006,25 @@
     },
     {
       "caller_arguments": {
+        "scope": "unit",
+        "unit_guid": "UNIT-1"
+      },
+      "id": "doctrine.get:valid-3",
+      "invariant_id": null,
+      "operation": "doctrine.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "actual": true,
+        "mission_guid": null,
+        "scope": "unit",
+        "side_guid": null,
+        "unit_guid": "UNIT-1"
+      }
+    },
+    {
+      "caller_arguments": {
         "__unexpected__": true,
         "scope": "side",
         "side_guid": "SIDE-1"
@@ -1024,6 +1043,7 @@
     },
     {
       "caller_arguments": {
+        "mission_guid": "MISSION-1",
         "scope": "unit",
         "unit_guid": "UNIT-1"
       },
@@ -1034,6 +1054,7 @@
       "trusted_enrichment": {},
       "valid": false,
       "wire_arguments": {
+        "mission_guid": "MISSION-1",
         "scope": "unit",
         "unit_guid": "UNIT-1"
       }
@@ -3315,6 +3336,51 @@
     },
     {
       "caller_arguments": {
+        "scope": "unit",
+        "unit_guid": "UNIT-1",
+        "weapon_control_air": "inherit"
+      },
+      "id": "doctrine.set:valid-4",
+      "invariant_id": null,
+      "operation": "doctrine.set",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "automatic_evasion": null,
+        "bvr_logic": null,
+        "dipping_sonar": null,
+        "engage_opportunity_targets": null,
+        "engaging_ambiguous_targets": null,
+        "fuel_state_planned": null,
+        "fuel_state_rtb": null,
+        "ignore_emcon_while_under_attack": null,
+        "ignore_plotted_course": null,
+        "maintain_standoff": null,
+        "mission_guid": null,
+        "nuclear_use": null,
+        "recharge_on_attack": null,
+        "recharge_on_patrol": null,
+        "refuel_unrep": null,
+        "scope": "unit",
+        "side_guid": null,
+        "unit_guid": "UNIT-1",
+        "use_aip": null,
+        "use_sams_in_anti_surface_mode": null,
+        "weapon_control_air": "inherit",
+        "weapon_control_land": null,
+        "weapon_control_subsurface": null,
+        "weapon_control_surface": null,
+        "weapon_state_planned": null,
+        "weapon_state_rtb": null,
+        "withdraw_on_attack": null,
+        "withdraw_on_damage": null,
+        "withdraw_on_defence": null,
+        "withdraw_on_fuel": null
+      }
+    },
+    {
+      "caller_arguments": {
         "__unexpected__": true,
         "scope": "side",
         "side_guid": "SIDE-1",
@@ -4235,6 +4301,30 @@
     },
     {
       "caller_arguments": {
+        "full_wra": true,
+        "scope": "unit",
+        "target_type": "Air_Contact_Unknown_Type",
+        "unit_guid": "UNIT-1"
+      },
+      "id": "doctrine.wra.get:valid-3",
+      "invariant_id": null,
+      "operation": "doctrine.wra.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "contact_guid": null,
+        "full_wra": true,
+        "mission_guid": null,
+        "scope": "unit",
+        "side_guid": null,
+        "target_type": "Air_Contact_Unknown_Type",
+        "unit_guid": "UNIT-1",
+        "weapon_dbid": null
+      }
+    },
+    {
+      "caller_arguments": {
         "__unexpected__": true,
         "scope": "side",
         "side_guid": "SIDE-1",
@@ -4271,6 +4361,24 @@
         "scope": "side",
         "side_guid": "SIDE-1",
         "target_type": "Air_Contact_Unknown_Type"
+      }
+    },
+    {
+      "caller_arguments": {
+        "full_wra": true,
+        "scope": "unit",
+        "unit_guid": "UNIT-1"
+      },
+      "id": "doctrine.wra.get:invalid-invariant-2",
+      "invariant_id": "doctrine_wra_target_selector",
+      "operation": "doctrine.wra.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "full_wra": true,
+        "scope": "unit",
+        "unit_guid": "UNIT-1"
       }
     },
     {
@@ -4332,6 +4440,37 @@
         "side_guid": "SIDE-1",
         "target_type": null,
         "unit_guid": null,
+        "weapon_dbid": 2001,
+        "weapons_per_salvo": "max"
+      }
+    },
+    {
+      "caller_arguments": {
+        "firing_range": 75,
+        "scope": "unit",
+        "self_defence_range": "system",
+        "shooters_per_salvo": "inherit",
+        "target_type": "Air_Contact_Unknown_Type",
+        "unit_guid": "UNIT-1",
+        "weapon_dbid": 2001,
+        "weapons_per_salvo": "max"
+      },
+      "id": "doctrine.wra.set:valid-3",
+      "invariant_id": null,
+      "operation": "doctrine.wra.set",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "contact_guid": null,
+        "firing_range": 75,
+        "mission_guid": null,
+        "scope": "unit",
+        "self_defence_range": "system",
+        "shooters_per_salvo": "inherit",
+        "side_guid": null,
+        "target_type": "Air_Contact_Unknown_Type",
+        "unit_guid": "UNIT-1",
         "weapon_dbid": 2001,
         "weapons_per_salvo": "max"
       }
@@ -4884,7 +5023,7 @@
           "component_id_or_name": "Every five minutes",
           "component_type": "RegularTime",
           "mode": "add",
-          "parameters_json": "{\"Interval\":300}"
+          "parameters_json": "{\"Interval\":5}"
         },
         "function": "ScenEdit_SetTrigger"
       },
@@ -4900,7 +5039,7 @@
           "component_type": "RegularTime",
           "mode": "add",
           "new_description": null,
-          "parameters_json": "{\"Interval\":300}"
+          "parameters_json": "{\"Interval\":5}"
         },
         "function": "ScenEdit_SetTrigger"
       }

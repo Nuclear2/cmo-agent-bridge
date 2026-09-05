@@ -15,7 +15,9 @@ param(
     [string]$Action,
 
     [ValidateRange(-1, 5)]
-    [int]$RateCode = -1
+    [int]$RateCode = -1,
+
+    [string]$TraceId = ""
 )
 
 Set-StrictMode -Version Latest
@@ -25,6 +27,25 @@ $script:FailureCode = "HOST_ERROR"
 $script:FailureDetails = [ordered]@{}
 $script:RunningTransitionAttempted = $false
 $script:SafetyPauseRequired = $false
+$script:ActionStatus = "not_attempted"
+$script:Phase = "helper_start"
+$script:Clock = [Diagnostics.Stopwatch]::StartNew()
+
+function Write-Phase {
+    param([Parameter(Mandatory = $true)][string]$Name)
+
+    $script:Phase = $Name
+    if ($TraceId) {
+        $record = [ordered]@{
+            trace_id = $TraceId
+            phase = $Name
+            elapsed_seconds = $script:Clock.Elapsed.TotalSeconds
+            action_status = $script:ActionStatus
+        }
+        [Console]::Error.WriteLine("CMO_UI_TIME_TRACE " + ($record | ConvertTo-Json -Compress))
+        [Console]::Error.Flush()
+    }
+}
 
 function Write-JsonResult {
     param(
@@ -55,6 +76,7 @@ function Throw-UiFailure {
 }
 
 try {
+    Write-Phase "load_automation"
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
     Add-Type @"
@@ -191,6 +213,7 @@ function Get-UniqueControl {
         [Windows.Automation.AutomationElement]::AutomationIdProperty,
         $AutomationId
     )
+    Write-Phase ("find_control:" + $AutomationId)
     $matches = $Root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
     if ($matches.Count -ne 1) {
         Throw-UiFailure `
@@ -240,6 +263,7 @@ function Get-RunControl {
     )
     $lastCount = 0
     for ($attempt = 0; $attempt -lt $RetryCount; $attempt++) {
+        Write-Phase "find_run_control"
         $matches = $Root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
         $lastCount = $matches.Count
         if ($matches.Count -eq 1) {
@@ -275,6 +299,7 @@ function Get-RunControl {
 }
 
 function Get-WindowContext {
+    Write-Phase "process_identity"
     [Diagnostics.Process]$process = Assert-ProcessIdentity
     $process.Refresh()
     $handle = $process.MainWindowHandle
@@ -285,6 +310,7 @@ function Get-WindowContext {
             -Details @{ pid = $ProcessId }
     }
 
+    Write-Phase "window_context"
     $root = [Windows.Automation.AutomationElement]::FromHandle($handle)
     if ($null -eq $root -or $root.Current.ProcessId -ne $ProcessId) {
         Throw-UiFailure `
@@ -344,6 +370,7 @@ function Get-RunState {
         [Windows.Automation.AutomationElement]$RunControl
     )
 
+    Write-Phase "read_run_state"
     $automationId = [string]$RunControl.Current.AutomationId
     $identityClassification = switch ($automationId) {
         "PlayButton" { "paused" }
@@ -419,6 +446,7 @@ function Get-RateCode {
         [Windows.Automation.AutomationElement]$ComboBox
     )
 
+    Write-Phase "read_rate"
     $observed = New-Object System.Collections.Generic.List[string]
     $codes = New-Object System.Collections.Generic.HashSet[int]
     $selectionObject = $null
@@ -564,6 +592,8 @@ function Ensure-RunState {
     $invoke = Get-InvokePattern `
         -Element $runControl `
         -AutomationId ([string]$runControl.Current.AutomationId)
+    $script:ActionStatus = "possibly_applied"
+    Write-Phase ("invoke_run_state:" + $ExpectedState)
     $invoke.Invoke()
     Wait-RunState -Root $Root -ExpectedState $ExpectedState
 }
@@ -633,6 +663,9 @@ function Add-MatchingRateItems {
         [int]$ExpectedRateCode,
 
         [Parameter(Mandatory = $true)]
+        [Windows.Automation.AutomationElement]$ComboBox,
+
+        [Parameter(Mandatory = $true)]
         [Collections.Generic.Dictionary[string, Windows.Automation.AutomationElement]]$Matches
     )
 
@@ -646,6 +679,14 @@ function Add-MatchingRateItems {
                 [Windows.Automation.SelectionItemPattern]::Pattern,
                 [ref]$selectionItem
             )
+        ) {
+            continue
+        }
+        # A same-process popup is not sufficient identity: it must belong to this combo.
+        $container = ([Windows.Automation.SelectionItemPattern]$selectionItem).Current.SelectionContainer
+        if (
+            $null -eq $container -or
+            -not [Windows.Automation.Automation]::Compare($container, $ComboBox)
         ) {
             continue
         }
@@ -697,11 +738,13 @@ function Set-TimeRate {
     $matches = New-Object `
         "Collections.Generic.Dictionary[string,Windows.Automation.AutomationElement]"
     try {
+        Write-Phase "expand_rate_list"
         if ($expand.Current.ExpandCollapseState -ne [Windows.Automation.ExpandCollapseState]::Expanded) {
             $expand.Expand()
             Start-Sleep -Milliseconds 75
         }
 
+        Write-Phase "find_combo_rate_items"
         $comboElements = $ComboBox.FindAll(
             [Windows.Automation.TreeScope]::Descendants,
             [Windows.Automation.Condition]::TrueCondition
@@ -709,20 +752,36 @@ function Set-TimeRate {
         Add-MatchingRateItems `
             -Elements $comboElements `
             -ExpectedRateCode $ExpectedRateCode `
+            -ComboBox $ComboBox `
             -Matches $matches
 
-        $processCondition = New-Object Windows.Automation.PropertyCondition(
-            [Windows.Automation.AutomationElement]::ProcessIdProperty,
-            $ProcessId
-        )
-        $desktopElements = [Windows.Automation.AutomationElement]::RootElement.FindAll(
-            [Windows.Automation.TreeScope]::Descendants,
-            $processCondition
-        )
-        Add-MatchingRateItems `
-            -Elements $desktopElements `
-            -ExpectedRateCode $ExpectedRateCode `
-            -Matches $matches
+        if ($matches.Count -eq 0) {
+            Write-Phase "find_process_popups"
+            $processCondition = New-Object Windows.Automation.PropertyCondition(
+                [Windows.Automation.AutomationElement]::ProcessIdProperty,
+                $ProcessId
+            )
+            # Detached combo popups are desktop children. Never walk the desktop subtree.
+            $processWindows = [Windows.Automation.AutomationElement]::RootElement.FindAll(
+                [Windows.Automation.TreeScope]::Children,
+                $processCondition
+            )
+            foreach ($window in $processWindows) {
+                if ([Windows.Automation.Automation]::Compare($window, $Root)) {
+                    continue
+                }
+                Write-Phase "find_popup_rate_items"
+                $popupElements = $window.FindAll(
+                    [Windows.Automation.TreeScope]::Descendants,
+                    [Windows.Automation.Condition]::TrueCondition
+                )
+                Add-MatchingRateItems `
+                    -Elements $popupElements `
+                    -ExpectedRateCode $ExpectedRateCode `
+                    -ComboBox $ComboBox `
+                    -Matches $matches
+            }
+        }
 
         if ($matches.Count -ne 1) {
             Throw-UiFailure `
@@ -742,15 +801,19 @@ function Set-TimeRate {
                 -Code "PATTERN_UNAVAILABLE" `
                 -Message "The selected CMO rate item does not expose SelectionItemPattern."
         }
+        $script:ActionStatus = "possibly_applied"
+        Write-Phase "select_rate"
         ([Windows.Automation.SelectionItemPattern]$selectionObject).Select()
         Start-Sleep -Milliseconds 75
     }
     finally {
+        Write-Phase "collapse_rate_list"
         if ($expand.Current.ExpandCollapseState -eq [Windows.Automation.ExpandCollapseState]::Expanded) {
             $expand.Collapse()
         }
     }
 
+    Write-Phase "verify_rate"
     Wait-TimeRate -Root $Root -ExpectedRateCode $ExpectedRateCode
 }
 
@@ -925,6 +988,7 @@ $originalForeground = [IntPtr]::Zero
 $originalForegroundProcessId = [uint32]0
 $context = $null
 try {
+    Write-Phase "capture_foreground"
     $originalForeground = [CmoForegroundWindow]::GetForegroundWindow()
     $originalForegroundProcessId = [CmoForegroundWindow]::GetWindowProcessId(
         $originalForeground
@@ -966,6 +1030,8 @@ try {
                 $invoke = Get-InvokePattern -Element $playAtOne -AutomationId "PlayButtonAt1Time"
                 $script:SafetyPauseRequired = ($state -eq "paused")
                 $script:RunningTransitionAttempted = $true
+                $script:ActionStatus = "possibly_applied"
+                Write-Phase "invoke_play_1x"
                 $invoke.Invoke()
                 Wait-RunState -Root $context.root -ExpectedState "running"
                 Wait-TimeRate -Root $context.root -ExpectedRateCode 0
@@ -973,7 +1039,21 @@ try {
         }
     }
 
-    $verified = Get-WindowContext
+    if ($Action -eq "get") {
+        # A read needs no second full control-tree search. Retain the identity check.
+        Write-Phase "verify_read_identity"
+        $identity = Assert-ProcessIdentity
+        $identity.Refresh()
+        if ($identity.MainWindowHandle -ne $originalHandle) {
+            Throw-UiFailure -Code "WINDOW_IDENTITY_MISMATCH" `
+                -Message "CMO's main window changed during the state read."
+        }
+        $verified = $context
+    }
+    else {
+        Write-Phase "verify_action_context"
+        $verified = Get-WindowContext
+    }
     if ($verified.handle -ne $originalHandle) {
         Throw-UiFailure `
             -Code "WINDOW_IDENTITY_MISMATCH" `
@@ -1007,9 +1087,15 @@ try {
             -Code "ACTION_NOT_OBSERVED" `
             -Message "CMO did not start running at 1x."
     }
-    Restore-OriginalForeground `
-        -OriginalForeground $originalForeground `
-        -OriginalProcessId $originalForegroundProcessId
+    $script:ActionStatus = "verified"
+    Write-Phase "snapshot_verified"
+    if ($Action -ne "get") {
+        Write-Phase "restore_foreground"
+        Restore-OriginalForeground `
+            -OriginalForeground $originalForeground `
+            -OriginalProcessId $originalForegroundProcessId
+    }
+    Write-Phase "complete"
     Write-JsonResult $snapshot
 }
 catch {
@@ -1019,6 +1105,9 @@ catch {
     foreach ($key in $script:FailureDetails.Keys) {
         $primaryDetails[$key] = $script:FailureDetails[$key]
     }
+    $primaryDetails["phase"] = $script:Phase
+    $primaryDetails["action_status"] = $script:ActionStatus
+    $primaryDetails["action_may_have_applied"] = ($Action -ne "get" -and $script:ActionStatus -ne "not_attempted")
     if ($script:RunningTransitionAttempted -and $script:SafetyPauseRequired) {
         $primaryDetails["action_may_have_applied"] = $true
         $primaryDetails["safety_pause_attempted"] = $true
@@ -1035,7 +1124,8 @@ catch {
             $primaryDetails["safety_pause_helper_code"] = $script:FailureCode
         }
     }
-    if ($null -ne $originalForeground -and $null -ne $context) {
+    if ($Action -ne "get" -and $null -ne $originalForeground -and $null -ne $context) {
+        Write-Phase "restore_foreground_after_error"
         Restore-OriginalForeground `
             -OriginalForeground $originalForeground `
             -OriginalProcessId $originalForegroundProcessId

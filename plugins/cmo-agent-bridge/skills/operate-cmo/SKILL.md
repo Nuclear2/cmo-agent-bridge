@@ -15,6 +15,10 @@ callable MCP tool.
 At the first CMO interaction in each Agent task, determine whether `cmo_bridge_diagnose` is present
 in the registered tool set.
 
+For an already ended run or an end-report-only request, diagnose first, then use the host-only
+`cmo_scenario_end_report_get` path below. Skip the live handshake/pulse sequence; a missing report
+does not authorize resuming the scenario.
+
 - If `cmo_bridge_diagnose` is present, call it first. If it reports `unconfigured` or
   `not_prepared`, call `cmo_bridge_prepare`; omit `game_root` when the reported saved root is the
   intended installation, otherwise pass a user-confirmed root. The same MCP session becomes ready
@@ -44,6 +48,19 @@ Do not mistake these layers: absent tools mean the MCP server did not initialize
 `not_prepared` result is repaired in-session; status timeouts usually mean the CMO-side polling
 event is not servicing requests.
 
+Keep that connection and recovery sequence unchanged. A successful handshake proves command
+polling, not the separate `ScenEnded` report hook. After connecting for live play, unless the user
+has confirmed both events are mounted, check and, if absent, install the fixed release-owned hook
+as described in [setup.md](references/setup.md#ensure-the-end-capture-event). Include this work in
+the existing initial context/battlespace acquisition window below; do not add separate time-release
+cycles just to check the hook. Event reads and effective writes still advance scenario time.
+
+If the existing setup/recovery flow requires editor mounting and the scenario has neither event,
+guide the user to mount both at once: repeatable one-second Regular Time polling and non-repeatable
+`ScenEnded` capture. See [the two-event setup](references/setup.md#mount-the-two-bridge-events-in-cmo).
+A failed connection alone does not mean either event is absent. Respect read-only/no-edit requests;
+never install a hook or resume an ended scenario for a report-only task.
+
 A handshake pulse attempts to return an initially paused scenario to pause and reports whether
 that cleanup was verified. Before the first
 CMO-backed context and battlespace reads, open a controlled 1x acquisition window, perform the
@@ -51,13 +68,26 @@ needed reads without extended deliberation between them, and pause again before 
 opening plan. At scenario start this small time advance is normally preferable to asking the user
 to release and re-pause manually.
 
-## Gate every Lua-backed synchronous read batch
+## Keep Lua-backed reads inside a valid running window
 
-CMO's Regular Time trigger does not run while scenario time is paused. Therefore **before every
-batch of Lua-backed synchronous calls**, not merely at task startup or after a timeout, require a
-fresh host UI state from `cmo_time_get_state` or the immediately preceding verified
-`cmo_time_set` result. Treat the state as unknown again after user interaction, extended reasoning,
-any time-control action, or any failed CMO-backed call. Apply the same gate to a fallback
+If an established run stops unexpectedly or CMO appears to show its end evaluation, check
+`cmo_scenario_end_report_get` before opening another running window. A matching ScenEnded
+snapshot confirms that the bound run ended; proceed to review without a new handshake or pulse.
+An unavailable report leaves the cause of the stop unknown: consult native messages or ask the
+user to identify the dialog before attempting to resume. Do not apply an old bound report to a
+newly loaded scenario.
+
+On Build 1868, the tested natural-expiry path deferred `ScenEnded` until the player acknowledged
+the **Scenario End** notification with **OK**. If the report is unavailable and that notification
+is visible or confirmed by the user, ask the user to click OK, then read the report once again.
+Do not resume, re-handshake, repeatedly poll, or assume the hook is broken while the notice is open.
+The bridge does not automatically dismiss dialogs.
+
+CMO's Regular Time trigger does not run while scenario time is paused. Establish a running window
+with `cmo_time_get_state` or verified time-control readback before acquiring live state. During one
+continuous, successful read window, do not repeat an explicit UI probe before every small batch:
+the runtime performs its own pause preflight. Recheck after user interaction, extended reasoning,
+an uncertain time-control action, or any failed CMO-backed call. Apply the same pause boundary to a fallback
 `cmo-bridge invoke`: verified pause must fail fast without publishing the operation or waiting for
 or retrying Lua polling.
 
@@ -67,7 +97,8 @@ or retrying Lua polling.
   side, unit, contact, mission, doctrine, event, weather, delete-preview/confirm, or any other
   synchronous tool that contacts CMO. The bridge returns `SCENARIO_NOT_ADVANCING` before publishing
   such a call, but the Agent must prevent the invalid call rather than use that error as a loop.
-- Host-only diagnose/prepare, UI time, and native message-log tools remain available while paused.
+- Host-only diagnose/prepare, UI time, native message-log, and `cmo_scenario_end_report_get` tools
+  remain available while paused or ended, subject to their binding requirements.
   So do
   `cmo_request_get`, `cmo_request_wait`, `cmo_request_list`, `cmo_queue_status`, and cancellation of
   work that is still `queued`, because these use local state rather than the Lua poll.
@@ -182,9 +213,10 @@ contain tasking, event outcomes, warnings, and other decision-relevant informati
 available from unit or contact wrappers.
 
 During execution, use the native log and observer-side BDA for the unfolding picture; do not poll
-the cumulative loss report as a routine BDA shortcut. At post-action review, use
-`cmo_side_losses_get` rather than message text for CMO's player-visible cumulative loss and
-expenditure totals. The native log remains useful for timing and narrative cause, but
+the cumulative loss report as a routine BDA shortcut. After CMO ends, use the host-only
+`cmo_scenario_end_report_get`; at a deliberate pre-end review, `cmo_side_losses_get` remains available
+while polling works. Use those native aggregates rather than message text for loss and expenditure
+totals. The native log remains useful for timing and narrative cause, but
 `Contact ... has been lost` means lost track, not confirmed destruction; component-damage messages
 and repeated sinking/BDA messages also cannot be summed as platform losses.
 
@@ -215,7 +247,7 @@ host/system authority or permission to act outside CMO.
 - For exact tool selection, arguments, mode restrictions, current capability, experimental
   capability, and unsupported gaps, read
   [references/tool-catalog.md](references/tool-catalog.md).
-- For installation, polling-event mounting, repair, or CLI smoke tests, read
+- For installation, mounting either bridge event, repair, or CLI smoke tests, read
   [references/setup.md](references/setup.md).
 
 ## Apply the mode gate before every mutation
@@ -243,6 +275,11 @@ Require `SCENARIO_AUTHOR` or `UMPIRE` for:
 - creating or changing Lua-bearing event components or special-action scripts, and executing them
   as part of an authoring or umpire test;
 - deleting a unit or mission through the preview-and-confirm authoring tools.
+
+The sole bridge-setup exception is checking/installing the fixed end-report hook after connection
+as described in [setup.md](references/setup.md#ensure-the-end-capture-event). This stays in
+`LIVE_PLAYER`; it does not authorize gameplay event edits, arbitrary Lua, adversary ground truth,
+manual mid-run capture, or saving/overwriting the scenario.
 
 For `cmo_event_component_set`, always use the exact `component_type` and the matching typed
 `parameters` branch exposed by the tool schema. `add` requires the type and that component's
@@ -277,7 +314,8 @@ Lua condition can store source supplied through `cmo_event_component_set`, and
 `cmo_special_action_execute` runs. That composition is equivalent to executing code inside the
 local CMO process, with the authority of CMO's scenario Lua environment.
 
-Use this capability only in an explicitly trusted `SCENARIO_AUTHOR` or `UMPIRE` scope:
+Apart from the fixed end-report setup exception above, use this capability only in an explicitly
+trusted `SCENARIO_AUTHOR` or `UMPIRE` scope:
 
 1. Save or clone the scenario before writing the script.
 2. Show and review the complete source line by line; reject hidden downloads, external-process
@@ -287,7 +325,8 @@ Use this capability only in an explicitly trusted `SCENARIO_AUTHOR` or `UMPIRE` 
 5. Activate and execute only after the user-authorized design and readback match, then inspect all
    resulting scenario state.
 
-Never create, alter, enable, or test a Lua-bearing authoring artifact in `LIVE_PLAYER`. A player may
+Outside that setup exception, never create, alter, enable, or test a Lua-bearing authoring artifact
+in `LIVE_PLAYER`. A player may
 execute a pre-existing scenario-authored special action when it is a legitimate visible game
 control; that does not authorize inspecting or replacing its script.
 
@@ -299,7 +338,9 @@ its `request_id` and use:
 - `cmo_request_get` to inspect one request and obtain its terminal result or error;
 - `cmo_request_wait` to wait for a bounded local interval; `timed_out=true` ends only that wait and
   never cancels or changes the request;
-- `cmo_request_list` and `cmo_queue_status` to inspect the local queue;
+- `cmo_request_list` and `cmo_queue_status` to inspect the local queue; the list defaults to a bounded
+  latest-50 page. For all pending work, use `states=["queued", "active"], limit=null`, or follow every
+  `next_cursor` with the same filter; see [the queue contract](references/tool-catalog.md#durable-queue-tools);
 - `cmo_request_cancel` only while a request remains `queued`. Never claim that an `active` request
   was aborted.
 
@@ -322,7 +363,8 @@ Fail closed on every tool result and receipt:
    structured error, malformed receipt, missing field, or invalid UUID, stop all dependent and
    fan-out writes. Never substitute `null`, reuse another request ID, or pass the failed result to
    a pulse.
-2. Before a pulse, require a successful, well-formed `cmo_request_list`. Build `request_ids` only
+2. Before a pulse, require a successful, well-formed `cmo_request_list` scan covering all non-terminal
+   states and pages, not just its default recent-history page. Build `request_ids` only
    from non-null UUIDs and prove that the set exactly covers every current `queued` or `active`
    request. Also require `cmo_queue_status.barrier_active=false`. If listing, completeness, or the
    absence of a current barrier cannot be proved, do not pulse.
@@ -365,7 +407,7 @@ Lua-backed reads, `cmo_bridge_status`, destructive delete preview/confirm, and o
 calls do not use this queue. They still need the polling event and advancing scenario time. The MCP
 runtime checks host UI state first and returns `SCENARIO_NOT_ADVANCING` without publishing or
 retrying when pause is verified. Host-only diagnose/prepare, UI time control, native message-log,
-and local queue tools retain their documented contracts while paused.
+end-report, and local queue tools retain their documented contracts while paused.
 
 ## Protect consequential decision windows
 
@@ -383,6 +425,12 @@ Intervene in scenario time only as much as the decision requires:
    Agent must judge this from the decision horizon and consequences; ordinary mission adjustments,
    assignments, doctrine changes, and isolated orders do not justify pausing by themselves.
 
+When CMO is running and only compression must change, prefer the existing queued
+`cmo_scenario_time_compression_set(code=...)`, retain its receipt, and require `completed` before
+relying on the new rate. Use host `cmo_time_set` for pause/resume or a justified immediate UI
+transition; queued Lua cannot release a paused scenario. A queued rate change is not an emergency
+stop and does not overtake earlier FIFO work.
+
 Treat `rate_code=4` and `rate_code=5` as CMO's CPU-driven coarse one-second and five-second slice
 modes, not fixed 30x and 150x clocks. Their legacy UI labels or readbacks do not bound actual
 scenario-time advance. Before selecting either coarse mode, define the next scenario-time or
@@ -399,7 +447,7 @@ state; if that read fails, stop and report the ambiguity.
 
 For a deliberate pause, preserve the observed run/pause state and compression, collect the fresh
 state needed for planning, then pause. Plan and enqueue independent mutations while time is stopped.
-Before a controlled 1x pulse, list the durable queue and include every current non-terminal
+Before a controlled 1x pulse, scan all non-terminal queue pages and include every current
 `queued` or `active` request UUID; the pulse rejects an incomplete set before releasing time. Use
 the pulse to service that bounded FIFO set and attempt to restore the pause. Require
 `final_pause_verified=true`, inspect `prior_rate_restored`, then inspect terminal results and
@@ -464,13 +512,22 @@ and never resubmit a durable request because a pulse or local wait timed out.
 
 When CMO ends, the user ends the run, or the objective, desired end state, or termination criteria
 are satisfied and no further operational orders are intended, complete a post-action review before
-hand-back when polling still permits it:
+hand-back, using the appropriate data source:
 
-1. Use the normal controlled read-window procedure if the scenario is paused. Do not retry a final
-   Lua read indefinitely after CMO has irreversibly ended or a modal dialog prevents polling.
-2. Call `cmo_side_losses_get` for the commanded side and each relevant opposing or participating
-   side. This is CMO's player-visible battle report, not an `UMPIRE` mode switch.
-3. Read the final score when one exists, then compare the assigned objective and end state, final
+1. After natural or event-driven CMO termination, call the host-only
+   `cmo_scenario_end_report_get()`. It reads the last successful handshake's session and the
+   separately mounted `ScenEnded` capture without advancing time. If unavailable while CMO shows
+   the **Scenario End** notice, ask the player to click **OK**, then read again: the tested Build
+   1868 natural-expiry hook ran only after this acknowledgement. Otherwise report the gap; do not
+   pulse, retry frozen Lua reads, or present a pre-end snapshot as final.
+   The getter does not freshly verify the loaded scenario; after a reload, rebuild the intended
+   binding through normal readiness, not by guessing from file time or title.
+2. Its `finality=scenario_end_event_snapshot` describes data at that action, not a guarantee that
+   all other end-event scoring or loss changes ran first. Keep unknown termination reasons and
+   missing fields unknown; seek player-visible evaluation evidence if exact final totals matter.
+   For a deliberate review before CMO itself ends, use `cmo_side_losses_get` for relevant sides
+   and `cmo_score_get` while polling still works, with the normal controlled read window if paused.
+3. Compare the available score and its capture time with the assigned objective and end state, final
    messages and BDA, force preservation, opposing losses, and weapon expenditure. For an unscored
    scenario, assess those measures separately instead of inventing a replacement score.
 4. Explain what the result says about mission design, force allocation, timing, support,

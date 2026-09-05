@@ -1078,10 +1078,7 @@ def _run_lua(
         if not is_blue_side(side):
             return None
         value = str(selector)
-        if (
-            mission_delete_mode == "verify_error"
-            and value not in fixture.missions_by_guid
-        ):
+        if mission_delete_mode == "verify_error" and value not in fixture.missions_by_guid:
             raise RuntimeError("simulated post-delete lookup failure")
         return fixture.missions_by_guid.get(value) or fixture.missions_by_name.get(value)
 
@@ -1419,11 +1416,7 @@ def _run_lua(
         assert from_here["longitude"] is not None
         assert to_here["latitude"] is not None
         assert to_here["longitude"] is not None
-        return (
-            engagement_slant_range_nm
-            if bool(use_slant)
-            else engagement_horizontal_range_nm
-        )
+        return engagement_slant_range_nm if bool(use_slant) else engagement_horizontal_range_nm
 
     def delete_unit(descriptor: Any) -> bool:
         guid = str(descriptor["guid"])
@@ -3731,9 +3724,7 @@ def test_lua_unit_attack_contact_rejects_stale_contact_before_mutation() -> None
     assert evidence["mutation_barrier_written"] is False
     assert evidence["execute_started"] is False
     assert run.api_calls["attack_contact"] == ()
-    assert run.api_calls["get_contact"] == (
-        {"side": "SIDE-BLUE", "guid": "CONTACT-GONE"},
-    )
+    assert run.api_calls["get_contact"] == ({"side": "SIDE-BLUE", "guid": "CONTACT-GONE"},)
 
 
 @pytest.mark.parametrize(
@@ -4063,6 +4054,34 @@ def test_lua_call_event_create_preserves_editor_flags() -> None:
     assert event["Probability"] == 75
 
 
+@pytest.mark.parametrize("interval", [0, "0"])
+def test_lua_call_regular_time_zero_preset_is_forwarded_unchanged(interval: int | str) -> None:
+    run = _run_lua(
+        "lua.call",
+        {
+            "function": "ScenEdit_SetTrigger",
+            "arguments": {
+                "mode": "add",
+                "component_id_or_name": "Every second",
+                "component_type": "RegularTime",
+                "parameters_json": json.dumps({"Interval": interval}),
+            },
+        },
+    )
+
+    assert run.api_calls["set_trigger"] == (
+        {
+            "mode": "add",
+            "description": "Every second",
+            "type": "RegularTime",
+            "Interval": interval,
+        },
+    )
+    result = cast(dict[str, JsonValue], run.result)
+    component = cast(dict[str, JsonValue], result["data"])
+    assert component["Interval"] == interval
+
+
 def test_lua_call_event_component_normalizes_lua_script_to_crlf() -> None:
     run = _run_lua(
         "lua.call",
@@ -4100,9 +4119,7 @@ def test_lua_call_event_component_update_preflights_matching_type_and_omits_type
                 "mode": "update",
                 "component_id_or_name": "ACTION-COMPONENT-BASE",
                 "component_type": "Message",
-                "parameters_json": json.dumps(
-                    {"SideID": "SIDE-BLUE", "Text": "Updated"}
-                ),
+                "parameters_json": json.dumps({"SideID": "SIDE-BLUE", "Text": "Updated"}),
             },
         },
     )
@@ -4138,9 +4155,7 @@ def test_lua_call_event_component_update_wrong_type_fails_before_claim() -> None
 
     error = cast(dict[str, JsonValue], run.result)
     assert error["code"] == "CMO_LUA_ERROR"
-    assert "component type mismatch" in str(
-        cast(dict[str, JsonValue], error["details"])["reason"]
-    )
+    assert "component type mismatch" in str(cast(dict[str, JsonValue], error["details"])["reason"])
     evidence = cast(dict[str, JsonValue], error["mutation_not_started"])
     assert evidence["stage"] == "handler_preflight"
     assert evidence["mutation_barrier_written"] is False
@@ -5220,9 +5235,7 @@ def test_lua_mission_delete_lookup_failure_after_delete_is_unverifiable() -> Non
     assert "mission deletion could not be verified" in str(details["reason"])
     assert "simulated post-delete lookup failure" in str(details["reason"])
     assert error["mutation_not_started"] is None
-    assert run.api_calls["delete_mission"] == (
-        ("SIDE-BLUE", "MISSION-BLUE-0"),
-    )
+    assert run.api_calls["delete_mission"] == (("SIDE-BLUE", "MISSION-BLUE-0"),)
 
 
 def test_lua_mission_update_preserves_zone_order_and_returns_actual_wrapper() -> None:
@@ -5447,9 +5460,7 @@ def test_lua_mission_update_applies_class_specific_loop_and_emcon_fields(
         extra_mission_class=extra_mission_class,
     )
 
-    assert run.api_calls["set_mission"] == (
-        ("SIDE-BLUE", mission_guid, expected_descriptor),
-    )
+    assert run.api_calls["set_mission"] == (("SIDE-BLUE", mission_guid, expected_descriptor),)
 
 
 @pytest.mark.parametrize(
@@ -5796,9 +5807,7 @@ def test_lua_mission_target_add_accepts_actual_unit_guid() -> None:
     )
 
     assert cast(dict[str, JsonValue], run.result)["assigned"] is True
-    assert run.api_calls["assign_target"] == (
-        (("UNIT-BLUE-0",), "MISSION-BLUE-0"),
-    )
+    assert run.api_calls["assign_target"] == ((("UNIT-BLUE-0",), "MISSION-BLUE-0"),)
 
 
 def test_lua_mission_target_add_rejects_unknown_target_before_mutation() -> None:
@@ -6920,9 +6929,7 @@ def test_lua_mission_cargo_update_verifies_mount_quantity_delta() -> None:
         for item in cast(list[dict[str, JsonValue]], result["assigned_cargo"])
         if item["dbid"] == 901
     ]
-    assert matching == [
-        {"object_type": 1, "dbid": 901, "guid": None, "quantity": 3}
-    ]
+    assert matching == [{"object_type": 1, "dbid": 901, "guid": None, "quantity": 3}]
 
 
 def test_lua_mission_cargo_update_rejects_non_cargo_mission_before_mutation() -> None:
@@ -7034,6 +7041,46 @@ def test_lua_doctrine_wra_get_uses_weapon_id_and_normalizes_entries() -> None:
             }
         ],
     }
+
+
+@pytest.mark.parametrize(
+    "operation", ["doctrine.get", "doctrine.set", "doctrine.wra.get", "doctrine.wra.set"]
+)
+@pytest.mark.parametrize("with_null_side", [False, True])
+def test_lua_unit_doctrine_guid_only_omits_side_in_all_selectors(
+    operation: str, with_null_side: bool
+) -> None:
+    arguments: dict[str, object] = {"scope": "unit", "unit_guid": "UNIT-BLUE-1"}
+    if with_null_side:
+        arguments["side_guid"] = None
+    if "wra" in operation:
+        arguments.update({"target_type": "Aircraft", "weapon_dbid": 301})
+        if operation.endswith("set"):
+            arguments.update(
+                {
+                    "weapons_per_salvo": "max",
+                    "shooters_per_salvo": 2,
+                    "firing_range": 90,
+                    "self_defence_range": "inherit",
+                }
+            )
+        else:
+            arguments["full_wra"] = True
+    elif operation.endswith("set"):
+        arguments["weapon_control_air"] = "Hold"
+    run = _run_lua(operation, arguments)
+    result = cast(dict[str, JsonValue], run.result)
+    assert result["target_guid"] == "UNIT-BLUE-1"
+    if "wra" in operation:
+        for selector in run.api_calls["get_doctrine_wra"]:
+            assert "side" not in cast(dict[str, object], selector)
+        if operation.endswith("set"):
+            write = cast(tuple[dict[str, object], object], run.api_calls["set_doctrine_wra"][0])
+            assert "side" not in write[0]
+            assert write[0]["guid"] == "UNIT-BLUE-1"
+    else:
+        for call in run.api_calls["get_doctrine"]:
+            assert cast(dict[str, object], call)["side"] is None
 
 
 def test_lua_doctrine_wra_get_normalizes_documented_nil_as_empty_result() -> None:

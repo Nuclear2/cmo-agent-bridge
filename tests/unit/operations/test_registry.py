@@ -21,6 +21,7 @@ from cmo_agent_bridge.operations.models import (
     DoctrineSelector,
     DoctrineSetArgs,
     DoctrineSetResult,
+    DoctrineWraGetArgs,
     DoctrineWraSetArgs,
     EmconSetArgs,
     MissionCreateArgs,
@@ -249,9 +250,7 @@ def test_lua_event_components_reject_cross_kind_types_before_queueing(
                 "mode": "add",
                 "component_id_or_name": "Invalid score threshold",
                 "component_type": "Points",
-                "parameters_json": (
-                    '{"SideID":"SIDE-1","PointValue":10,"ReachDirection":3}'
-                ),
+                "parameters_json": ('{"SideID":"SIDE-1","PointValue":10,"ReachDirection":3}'),
             },
         ),
         (
@@ -797,15 +796,11 @@ def test_mutation_scalar_inputs_are_strict_and_finite() -> None:
 
     for invalid_bool in (0, 1, "false", "true"):
         with pytest.raises(ValidationError):
-            UnitSetArgs.model_validate(
-                {"unit_guid": "UNIT-1", "force_speed": invalid_bool}
-            )
+            UnitSetArgs.model_validate({"unit_guid": "UNIT-1", "force_speed": invalid_bool})
 
     for invalid_number in (True, False, "12.5", float("inf"), float("-inf"), float("nan")):
         with pytest.raises(ValidationError):
-            UnitSetArgs.model_validate(
-                {"unit_guid": "UNIT-1", "speed": invalid_number}
-            )
+            UnitSetArgs.model_validate({"unit_guid": "UNIT-1", "speed": invalid_number})
 
     for invalid_integer in (True, False, "2"):
         with pytest.raises(ValidationError):
@@ -968,8 +963,7 @@ def test_scope_phase_and_emcon_invariants_are_strict() -> None:
     assert actual.actual is True
     inherited_actual = DoctrineGetArgs.model_validate({"scope": "side", "side_guid": "SIDE-1"})
     assert inherited_actual.actual is True
-    with pytest.raises(ValidationError):
-        DoctrineSelector.model_validate({"scope": "unit", "unit_guid": "UNIT-1"})
+    DoctrineSelector.model_validate({"scope": "unit", "unit_guid": "UNIT-1"})
     with pytest.raises(ValidationError):
         CompatProbeArgs.model_validate(
             {"phase": "collect-paused-special-action", "case": "high-speed"}
@@ -979,6 +973,52 @@ def test_scope_phase_and_emcon_invariants_are_strict() -> None:
         ReconcileArgs.model_validate({"disposition": "applied"})
     with pytest.raises(ValidationError):
         EmconSetArgs.model_validate({"scope": "unit", "target_guid": "U-1"})
+
+
+@pytest.mark.parametrize("side_guid", [None, "SIDE-1"])
+def test_unit_doctrine_and_wra_accept_guid_only_or_optional_side(side_guid: str | None) -> None:
+    selector = {"scope": "unit", "unit_guid": "UNIT-1", "side_guid": side_guid}
+    DoctrineGetArgs.model_validate(selector)
+    DoctrineSetArgs.model_validate({**selector, "weapon_control_air": "Hold"})
+    DoctrineWraGetArgs.model_validate({**selector, "target_type": "Aircraft", "full_wra": True})
+    DoctrineWraSetArgs.model_validate(
+        {
+            **selector,
+            "contact_guid": "CONTACT-1",
+            "weapon_dbid": 301,
+            "weapons_per_salvo": "max",
+            "shooters_per_salvo": "max",
+            "firing_range": "max",
+            "self_defence_range": "max",
+        }
+    )
+
+
+@pytest.mark.parametrize("full_wra", [False, True])
+@pytest.mark.parametrize("targets", [{}, {"contact_guid": "C-1", "target_type": "Aircraft"}])
+def test_full_wra_still_requires_exactly_one_target(
+    full_wra: bool, targets: dict[str, str]
+) -> None:
+    with pytest.raises(ValidationError, match="exactly one of contact_guid or target_type"):
+        DoctrineWraGetArgs.model_validate(
+            {"scope": "unit", "unit_guid": "UNIT-1", "full_wra": full_wra, **targets}
+        )
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        {"scope": "unit"},
+        {"scope": "unit", "side_guid": "SIDE-1"},
+        {"scope": "unit", "unit_guid": "U-1", "mission_guid": "M-1"},
+        {"scope": "side", "side_guid": "SIDE-1", "unit_guid": "U-1"},
+        {"scope": "mission", "mission_guid": "M-1"},
+        {"scope": "mission", "side_guid": "SIDE-1", "mission_guid": "M-1", "unit_guid": "U-1"},
+    ],
+)
+def test_doctrine_scope_selectors_remain_exclusive(selector: dict[str, str]) -> None:
+    with pytest.raises(ValidationError, match="doctrine selector fields do not match scope"):
+        DoctrineSelector.model_validate(selector)
 
 
 def test_doctrine_set_uses_official_allowlisted_values() -> None:

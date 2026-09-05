@@ -68,14 +68,18 @@ operation, complex strike package, unclear end state, or high-risk force commitm
 
 ## Protect the decision window
 
-Before every planned batch of CMO-backed synchronous reads, require a fresh
-`cmo_time_get_state` result unless the immediately preceding verified `cmo_time_set` already
-establishes the state. User interaction, extended reasoning, another time-control action, or a
-failed CMO call invalidates that observation. If CMO is paused, never start or retry the read batch:
+Establish a running read window with `cmo_time_get_state` or verified time-control readback.
+Do not duplicate that explicit UI probe before every small batch in one continuous, successful
+window; the runtime performs its own pause preflight. User interaction, extended reasoning, an
+uncertain time-control action, or a failed CMO call invalidates the observation. If CMO is paused,
+never start or retry the read batch:
 either use an explicitly stale prior snapshot or open the controlled 1x acquisition window below.
-The host-only `cmo_message_log_read` is an exception: it reads the retained native-log cursor without
-Lua polling and can reveal scenario tasking or a message associated with the pause. It does not make
-the rest of the paused read batch safe.
+Host-only `cmo_message_log_read` and `cmo_scenario_end_report_get` do not need Lua polling. The former
+can reveal scenario tasking or a message associated with the pause; the latter reads a matching
+end-event snapshot. Neither makes the rest of a paused or ended Lua read batch callable.
+For an unexpected stop in an established run, check the end-report tool before any release or
+pulse. A matching snapshot establishes that run's end; missing capture does not establish that
+the run is ongoing. Resolve the stop from native messages or the user's dialog observation.
 Use registered MCP tools for normal Agent work. A fallback `cmo-bridge invoke` is still a
 synchronous Lua-backed call and follows the same gate: verified pause must return
 `SCENARIO_NOT_ADVANCING` without publishing the operation or waiting for or retrying Lua polling.
@@ -84,8 +88,8 @@ Then choose the least intrusive procedure:
 - **Routine order:** keep the observed state and compression. Submit and resolve the order normally.
   High compression alone is not a reason to slow down when the decision horizon safely exceeds
   Agent and bridge latency.
-- **Moderate timing risk:** preserve the running compression, call
-  `cmo_time_set(state="running", rate_code=0)`, refresh the state, act and verify at 1x, then restore
+- **Moderate timing risk:** preserve the running compression, submit
+  `cmo_scenario_time_compression_set(code=0)`, wait for its completed readback, act and verify at 1x, then restore
   the preserved rate explicitly. Do not pause merely to change one mission, assignment, doctrine
   field, or other bounded order.
 - **Complex decision window:** use a pause for an initial global plan, a phase/objective transition,
@@ -115,6 +119,14 @@ the Agent changed. If execution, binding, or final-pause verification fails, cho
 safest verified state rather than blindly resuming. A pulse advances some scenario time because the
 Regular Time trigger cannot run at absolute zero time. See [tool-catalog.md](tool-catalog.md) for the
 host UI tool contracts.
+
+While already running, prefer `cmo_scenario_time_compression_set` for rate-only changes; it is an
+ordinary queued mutation and cannot overtake earlier FIFO work. Retain its UUID and wait for
+completion before relying on the new rate. Use host `cmo_time_set` for pause/resume, an immediate
+UI transition justified by the decision horizon, or when Lua polling is unavailable. Never use a
+queued Lua rate change to release a paused scenario. When gathering a pulse set, filter the queue
+for non-terminal states and follow every page; the default recent-history page is not a complete
+inventory of unfinished work.
 
 For any error from `cmo_time_get_state`, `cmo_time_set`, or `cmo_simulation_pulse`:
 
@@ -213,15 +225,17 @@ Use this sequence for every multi-unit or multi-mission write:
    UUID `request_id`.
 2. If any tool reports an error, returns no receipt, or returns a malformed/invalid request ID,
    stop the batch immediately. Do not append a placeholder ID and do not submit dependent work.
-3. At the checkpoint, call `cmo_request_list`. If it fails or returns malformed data, stop all new
-   writes. Otherwise retain every receipt and inspect all terminal results before the next batch.
+3. At the checkpoint, inspect the retained request IDs with `cmo_request_get`/`cmo_request_wait`,
+   or a bounded filtered `cmo_request_list`. If queue inspection fails or returns malformed data,
+   stop all new writes. Inspect the current batch's terminal results before the next batch; do
+   not dump all historical request results.
 4. Do not continue fan-out when a request tracked in the current batch becomes `rejected`, when a
    quarantine is explicitly unresolved, or while status reports a current Host safety barrier.
    Resolve the current condition first. Prior rejected requests and resolved quarantines are audit
    history. Treat the aggregate `quarantined` value as historical unless the explicit current
    barrier/unresolved fields say otherwise; never use historical terminal rows alone as a go/no-go
    signal.
-5. Before `cmo_simulation_pulse`, derive `request_ids` from the fresh list, reject every null or
+5. Before `cmo_simulation_pulse`, derive `request_ids` from a fresh scan of all non-terminal pages, reject every null or
    non-UUID value locally, and require exact coverage of all `queued` and `active` requests. If
    completeness is uncertain, do not release time.
 6. Yield control after every batch so a user interruption can be honored before another mutation
@@ -478,14 +492,22 @@ uncertainty, and avoid treating repeated BDA or sinking messages as duplicate pl
 
 Treat the simulation as ready for review when CMO ends, the user ends it, or the objective, desired
 end state, or termination criteria are satisfied and no further operational orders are intended.
-Before deliberately ending or handing back the run, take the final snapshot while polling still
-permits it when possible:
+Use the data path appropriate to whether CMO itself has ended:
 
-1. If paused, use one controlled 1x read window and restore the prior state afterward. Stop rather
-   than loop if an ended scenario or modal dialog cannot service Lua polling.
-2. Call `cmo_side_losses_get` for the commanded side and every relevant opposing or participating
-   side. CMO presents this battle report to normal players; reading it here remains `LIVE_PLAYER`.
-3. Read final score when available and the final native-message tail. Compare objective and end
+1. After natural or event-driven termination, call `cmo_scenario_end_report_get()` without a
+   pulse or time release. It reads the independent `ScenEnded` capture for the current established
+   session. Build 1868 natural expiry can defer the hook until the player clicks **OK** on the
+   **Scenario End** notice. If that notice is present and no report exists, request acknowledgement
+   and then read again, without releasing time or re-handshaking. Do not poll repeatedly while
+   awaiting acknowledgement. If still unavailable, disclose the gap and retain prior readings only as dated, non-final
+   evidence; neither paused UI state nor an empty message tail proves termination.
+2. Preserve `finality=scenario_end_event_snapshot`: these are the aggregates when the capture
+   action ran, not a guarantee that other end-event score/loss actions had finished. Use explicit
+   Player Evaluation evidence when exact final totals are required. Unknown reasons, thresholds,
+   or absent fields stay unknown. If reviewing before CMO itself ends, use `cmo_side_losses_get`
+   for relevant sides and `cmo_score_get` while polling still works; a paused read requires the
+   normal controlled 1x window. These player-visible aggregates remain `LIVE_PLAYER`.
+3. Read the native-message tail and compare the available score and capture time with objective and end
    state achievement, own losses, opposing losses, weapon expenditure, force preservation, BDA,
    and any unresolved effects. In an unscored scenario, keep these as separate measures.
 4. Assess the plan and execution: mission geometry and activation, allocation and reserve,
@@ -499,6 +521,11 @@ mid-battle; wait for the post-action review. Do not count `Contact ... has been 
 
 ## Recover from errors
 
+Before the handshake, read-timeout, or time-release recovery branches below, check the task's
+known lifecycle: if this same run has ended or only its existing report is requested, use
+`cmo_scenario_end_report_get` without a new handshake or time release. If the report is unavailable,
+keep lifecycle unknown; do not interpret absence as running or as permission to pulse.
+
 - Any `cmo_time_get_state`, `cmo_time_set`, or `cmo_simulation_pulse` error: apply the time-control
   recovery procedure in [Protect the decision window](#protect-the-decision-window). Never make a
   second recovery probe, and never probe at all when `safety_pause_verified=true`.
@@ -508,16 +535,19 @@ mid-battle; wait for the post-action review. Do not count `Contact ... has been 
 - `SCENARIO_NOT_ADVANCING`: whether returned by an MCP tool or fallback `cmo-bridge invoke`, the
   runtime verified pause and intentionally did not publish the synchronous CMO call or wait for or
   retry Lua polling. Do not repeat it. Read the retained native message-log cursor first when
-  available, then use local queue/time tools while paused or preserve the selected rate, inspect
+  available. If CMO may have ended, check `cmo_scenario_end_report_get` before considering any
+  time release. For a scenario still in play, use local queue/time tools while paused or preserve the selected rate, inspect
   non-terminal durable work, open one explicit 1x read window, complete the preselected reads
   without deliberation, and restore verified pause in cleanup.
-- `BRIDGE_UNRESPONSIVE` or a non-time-control `cmo_bridge_status` handshake `REQUEST_TIMEOUT`: call
+- `BRIDGE_UNRESPONSIVE` or a non-time-control `cmo_bridge_status` handshake `REQUEST_TIMEOUT`: for a
+  run still in play after applying the exception above, call
   `cmo_time_get_state`. If CMO is paused, list the durable queue, include every non-terminal request
   UUID in `cmo_simulation_pulse(handshake=true, request_ids=[...])`, and require it to restore the
   pause. If CMO is already running, do not change speed; repair the repeatable Regular Time polling
   event. Ask the user to operate time manually only when host UI control is unavailable or cannot
   verify state.
-- Other Lua-backed synchronous read `REQUEST_TIMEOUT`: do not retry first. Call
+- Other Lua-backed synchronous read `REQUEST_TIMEOUT`: do not retry first. Apply the ended-run
+  exception above; only for a run still in play, call
   `cmo_time_get_state`; treat an older time observation as stale. Read the native message-log
   cursor when available and inspect polling health. If paused, use an explicitly stale snapshot or
   the restrained 1x release/refresh/restore flow; if time already advances, repair the polling

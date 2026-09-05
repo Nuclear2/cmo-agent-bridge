@@ -1,6 +1,6 @@
 # 安装、升级与卸载
 
-> `v0.7.3` 是 **Preview / GitHub Pre-release**，不是稳定正式版。请先备份想定，并优先在测试副本
+> `v0.8.0` 是 **Preview / GitHub Pre-release**，不是稳定正式版。请先备份想定，并优先在测试副本
 > 上验证当前 CMO build、任务流程和写操作。
 
 ## 推荐方案：安装 Release wheel
@@ -31,10 +31,10 @@ uv --version
 若 `uv` 安装后当前终端仍找不到它，关闭并重新打开 PowerShell。其他官方安装方式见
 [uv installation](https://docs.astral.sh/uv/getting-started/installation/)。
 
-### 安装 v0.7.3 Preview
+### 安装 v0.8.0 Preview
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.7.3/cmo_agent_bridge-0.7.3-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.8.0/cmo_agent_bridge-0.8.0-py3-none-any.whl"
 uv tool install --python 3.12 $wheel
 uv tool update-shell
 ```
@@ -71,8 +71,10 @@ cmo-bridge prepare `
 
 - 把版本绑定的 Lua dispatcher 部署到 `Lua\CMOAgentBridge\versions\...`；
 - 创建 `Lua\CMOAgentBridge\inbox\request.lua` 和 `Lua\CMOAgentBridge\poll.lua`；
+- 创建独立结束记录脚本 `Lua\CMOAgentBridge\on_scenario_ended.lua`；
 - 把 game root 保存到 `%LOCALAPPDATA%\CMOAgentBridge\config.toml`；
-- 在 JSON 输出的 `lua_action` 字段中给出要挂载的脚本。
+- 在 JSON 输出的 `lua_action` 与 `end_capture_lua_action` 中给出两条 action 脚本，并以
+  `end_capture_trigger=ScenEnded` 标明结束触发器。
 
 如果之前保存的是另一个 CMO 安装目录，明确替换它：
 
@@ -84,9 +86,13 @@ cmo-bridge prepare `
 
 每次升级 bridge 后都要重新运行 `prepare`，确保主机 wheel 和 CMO 侧 Lua runtime 属于同一发布版。
 
-## 在想定中挂载轮询事件
+## 在想定中挂载两个桥接事件
 
-在 CMO 想定编辑器里创建：
+首次接入、两个事件都没有时，先运行 `prepare` 部署脚本，再由玩家在推演开始前、时间暂停时，
+在 CMO 编辑器里分别创建两个 event。都设为已启用、概率 100%、无条件，不混入玩法动作。
+已有命令轮询时只需补第二个，也可以交给成功连接后的 Agent 完成。
+
+命令轮询 event：
 
 1. 一个间隔为 1 秒的 **Regular Time** trigger；
 2. 一个 **Lua Script** action：
@@ -95,16 +101,47 @@ cmo-bridge prepare `
 return ScenEdit_RunScript('CMOAgentBridge/inbox/request.lua')
 ```
 
-3. 一个已启用且可重复执行的 event，并把上述 trigger 和 action 关联到它；
-4. 保存想定。
+3. 一个已启用且可重复执行的 event，把这组 trigger/action 只关联到它。
 
-### 普通玩家模式的重要限制
+结束记录 event：
 
-普通推演模式不会提供想定编辑器。因此：
+1. 一个 **Scenario Ends / ScenEnded** trigger；
+2. 一条独立 **Lua Script** action：
 
-- 如果想定文件已经保存了桥接事件，bridge 在普通玩家模式下可以正常工作；
-- 如果想定没有该事件，玩家无法仅靠 MCP 或 CLI 临时补挂；
-- 想定作者应在发布前预置并测试事件；旧想定则需先用编辑器修改并另存。
+```lua
+return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
+```
+
+3. 一个已启用、**不可重复执行**的 event，把这第二组 trigger/action 关联到它；
+4. 若要长期保留，由玩家另存想定副本，回到普通推演时加载这个版本。
+
+不要把两个 trigger 合并到同一 event，不要手动执行结束记录 action。`prepare` 只部署脚本，不会
+改写想定事件。玩家确认两个事件都配置好后，Agent 跳过额外检查；否则，Agent 在正常连接成功后，
+把终局事件的检查、必要的补挂与读回合并到已有的首次态势读取窗口，不另增反复释放时间的检查步骤。
+这些操作仍依赖 Lua 轮询，会推进想定。只读任务、明确禁止修改或已经结束的想定不自动补挂，
+也不会自动保存、覆盖原想定。若发现已有结束记录事件配置异常，Agent 会说明情况，而不是盲目重复创建。
+原有的首次握手、暂停检查和连接恢复流程不变；连接失败不能直接当作事件不存在。
+握手成功只说明命令轮询接通，不证明结束事件已经挂好。
+只有命令轮询时仍能发命令，但无法自动记录结束快照；已经结束且没有记录的运行不能事后补采。
+
+在测试副本分别验证自然到时和事件结束：结束后不恢复时间，调用 `cmo_scenario_end_report_get()`，
+核对它属于此前握手场次。`finality=scenario_end_event_snapshot` 表示记录 action 当时的快照，
+不保证其他结束动作都已完成。尤其有终局加分/损失动作时，与 Player Evaluation 比较。原生写出
+使用零单位导出容器，不依赖存活单位；实机已确认关闭 `io` 时仍可写出 `Comments`，即使返回
+单位数为 0。仍应验证全灭时的终局数据读取和保存重载情况；主机只以有效文件确认报告可读。
+缺失报告返回 unavailable，不代表零损失、未结束或可安全继续推进。
+Build 1868 本机自然到时测试中，`ScenEnded` 要在玩家确认 **Scenario End** 通知的 **OK** 后才执行。
+因此通知未确认时可能暂时没有文件；请玩家点 OK 后再读，不要重新握手或释放时间。插件不自动关弹窗。
+读取按最后成功握手的 activation 匹配，不按最新文件时间猜场次，也不实时核验当前界面加载的想定。
+结束后不要再握手取报告；换想定后按正常接入流程重新绑定。CLI 备用读取为
+`cmo-bridge scenario-end-report`，同样不依赖 Lua 轮询。
+
+### 普通推演模式
+
+- 如果想定文件已经保存了两个桥接事件，普通推演可处理命令并在结束时记录报告；
+- 如果想定没有事件，玩家无法仅靠尚未连接 CMO 的 MCP 或 CLI 临时补挂；
+- 只有命令轮询事件时，Agent 可在连接成功后的首次态势读取窗口中补挂结束记录事件；
+- 想定作者可在发布前预置并测试两个事件；玩家也可自行在编辑器补挂，按需另存。
 
 Regular Time trigger 只在想定时间推进时执行。游戏暂停时，普通 mutation 会留在本地持久 FIFO
 队列中。MCP server 提供三项 Windows 主机侧时间控制：
@@ -118,13 +155,19 @@ Regular Time trigger 只在想定时间推进时执行。游戏暂停时，普�
 
 前两项的 UI 读取/操作不需要 Lua 轮询。pulse 也会在主机侧控制暂停和释放，但握手或队列请求
 要完成，Regular Time 事件仍必须在释放窗口中正常轮询。调用 pulse 前先用 `cmo_request_list`
-列出队列，将所有 `queued`/`active` UUID 一并传入；遗漏任何非终态请求都会在时间释放前触发
+传 `states=["queued", "active"], limit=null`，或以同一筛选翻完所有页，将全部未完成 UUID 一并传入；
+默认最近 50 条历史不保证完整。
+遗漏任何非终态请求都会在时间释放前触发
 `STATE_CONFLICT`。
 
 首次连接时先读取时间状态：想定正在运行就直接调用 `cmo_bridge_status`，不要改变倍率；已经暂停则
 调用 `cmo_simulation_pulse(handshake=true)`。正常推演中的普通指令也应保持当前速度，只有复杂规划
 才暂停；中等时效风险可以临时降到 1x。pulse 超时不会取消或重新提交 durable request，并会尽力
 复停。由于 Lua 事件仍需要时间推进，这不是零时间单步。
+
+运行中仅调整倍率时，优先用 `cmo_scenario_time_compression_set(code=...)` 并等待其队列请求
+`completed`；它不能越过先前的 FIFO 请求，也不能释放已暂停的想定。暂停、恢复或需要立即核验的
+UI 状态切换仍使用 `cmo_time_set`。
 
 时间工具需要 MCP server 与 CMO 位于同一交互式 Windows 会话，且只有一个可明确识别的 CMO
 主窗口。它们使用语义 UI Automation，不发送全局键鼠输入；CMO 仍可能在按钮调用时短暂出现在
@@ -147,7 +190,7 @@ binding 不一致时，旧请求会被拒绝或隔离，不会跨想定执行。
 $installer = Join-Path $env:TEMP "install-codex-desktop.ps1"
 Invoke-WebRequest `
   -UseBasicParsing `
-  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.7.3/install-codex-desktop.ps1" `
+  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.8.0/install-codex-desktop.ps1" `
   -OutFile $installer
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
 ```
@@ -211,11 +254,11 @@ MCP server 提供工具，skill 提供如何评估、规划和安全使用这些
 plugin marketplace，可下载 Release 中的独立 Skill 包：
 
 ```powershell
-$skillZip = Join-Path $env:TEMP "operate-cmo-skill-0.7.3.zip"
-$skillRoot = Join-Path $env:TEMP "operate-cmo-skill-0.7.3"
+$skillZip = Join-Path $env:TEMP "operate-cmo-skill-0.8.0.zip"
+$skillRoot = Join-Path $env:TEMP "operate-cmo-skill-0.8.0"
 Invoke-WebRequest `
   -UseBasicParsing `
-  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.7.3/operate-cmo-skill-0.7.3.zip" `
+  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.8.0/operate-cmo-skill-0.8.0.zip" `
   -OutFile $skillZip
 Expand-Archive -LiteralPath $skillZip -DestinationPath $skillRoot -Force
 ```
@@ -226,7 +269,7 @@ Expand-Archive -LiteralPath $skillZip -DestinationPath $skillRoot -Force
 如果机器上已安装 Git，也可从标签固定的源码取得：
 
 ```powershell
-git clone --depth 1 --branch v0.7.3 https://github.com/Nuclear2/cmo-agent-bridge.git
+git clone --depth 1 --branch v0.8.0 https://github.com/Nuclear2/cmo-agent-bridge.git
 cd cmo-agent-bridge
 ```
 
@@ -243,7 +286,7 @@ plugins/cmo-agent-bridge/skills/operate-cmo/
 不想持久安装 CLI 时，可让 `uvx` 从 Release wheel 启动隔离环境：
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.7.3/cmo_agent_bridge-0.7.3-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.8.0/cmo_agent_bridge-0.8.0-py3-none-any.whl"
 uvx --python 3.12 --from $wheel cmo-bridge --help
 uvx --python 3.12 --from $wheel cmo-bridge prepare `
   --game-root "D:\Program Files (x86)\Steam\steamapps\common\Command - Modern Operations"
@@ -252,7 +295,7 @@ uvx --python 3.12 --from $wheel cmo-bridge prepare `
 对应的 MCP 命令为：
 
 ```text
-uvx --python 3.12 --from https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.7.3/cmo_agent_bridge-0.7.3-py3-none-any.whl cmo-bridge serve
+uvx --python 3.12 --from https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.8.0/cmo_agent_bridge-0.8.0-py3-none-any.whl cmo-bridge serve
 ```
 
 `uvx` 不创建持久 tool 安装，但会使用 `uv` 的下载缓存。它适合试用和固定版本的可移植配置；长期
@@ -374,7 +417,7 @@ claude plugin update cmo-agent-bridge@cmo-tools --scope user
 独立安装 CLI/wheel 的用户查看目标 Release 的 wheel 文件名，然后执行：
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.7.3/cmo_agent_bridge-0.7.3-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.8.0/cmo_agent_bridge-0.8.0-py3-none-any.whl"
 uv tool install --force --python 3.12 $wheel
 cmo-bridge prepare `
   --game-root "D:\Program Files (x86)\Steam\steamapps\common\Command - Modern Operations"
@@ -392,4 +435,5 @@ uv tool uninstall cmo-agent-bridge
 
 bridge 的本机配置和状态位于 `%LOCALAPPDATA%\CMOAgentBridge`，CMO 侧文件位于
 `<game-root>\Lua\CMOAgentBridge`。只有确认不再有想定或 Agent 使用它们后，才手工删除这些目录。
-想定内的 event 属于想定文件本身，需要由想定作者在编辑器中移除并重新保存。
+已经保存进想定的 event，需要由想定作者在编辑器中移除并重新保存；仅在当前运行中新增、未保存的
+终局事件会随本次运行丢弃。

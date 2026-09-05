@@ -223,7 +223,8 @@ manual implementation, approximation, or blocker.
 An initial global plan, phase or objective transition, or multi-domain deployment with substantial
 dependencies normally justifies a deliberate pause. Apply the least-intervention time policy and
 paused planning sequence in [live-operations.md](live-operations.md): preserve observed UI state and
-compression, obtain a fresh decision snapshot, pause, enqueue independent work, list the queue, and
+compression, obtain a fresh decision snapshot, pause, enqueue independent work, scan all
+non-terminal queue pages, and
 service every current non-terminal request ID through a bounded 1x pulse. Verify terminal results
 and explicitly restore the state and rate the Agent changed. Do not submit a dependent action before
 its prerequisite result exists.
@@ -275,9 +276,13 @@ the MOE.
 ### 9. Conduct post-action assessment
 
 When CMO ends, the user ends the run, or the objective, desired end state, or termination criteria
-are satisfied and no further operational orders are intended, read `cmo_side_losses_get` for the
-commanded side and every relevant opposing or participating side. CMO exposes this report to the
-normal player, so doing so at close remains `LIVE_PLAYER` rather than an umpire transition.
+are satisfied and no further operational orders are intended, follow
+[the post-action data-source procedure](live-operations.md#close-with-a-post-action-review).
+After CMO itself ends, use host-only `cmo_scenario_end_report_get` without resuming time; its
+`scenario_end_event_snapshot` finality is not proof that all other ending actions completed.
+Before CMO ends, `cmo_side_losses_get` remains a poll-dependent review option for relevant sides.
+CMO exposes these aggregates to the normal player, so their use at close remains `LIVE_PLAYER`
+rather than an umpire transition. Disclose missing capture or uncertain final totals.
 
 Compare mission and end-state achievement, final score when present, MOPs and MOEs, own and
 opposing losses, weapon expenditure, force preservation, final messages, and BDA. Use the result to
@@ -538,7 +543,7 @@ conservative time advancement, author-created event gates where authorized, and 
 readback. Anchored mission geometry should move without periodic coordinate rewriting, but it must
 still be checked after anchor movement or loss. After a successful `cmo_bridge_status` establishes
 the session binding, independent mutations can be durably queued while CMO is paused and will run
-FIFO when polling resumes. From a verified pause, list the queue and pass every non-terminal request
+FIFO when polling resumes. From a verified pause, scan all non-terminal queue pages and pass every request
 UUID to `cmo_simulation_pulse`; it services that complete FIFO set at 1x and restores the pause.
 Synchronous CMO reads, the pulse handshake, and Lua queue execution still require the polling event
 and advancing scenario time; host UI pause/run does not provide deterministic zero-time or

@@ -179,7 +179,9 @@ class OperationQueueRecord(BaseModel):
     def validate_exact_uuids(cls, value: UUID | None) -> UUID | None:
         return None if value is None else _require_uuid(value, "queue UUID")
 
-    @field_validator("root_key", "operation", "result_schema_id", "recovery_schema_id", mode="before")
+    @field_validator(
+        "root_key", "operation", "result_schema_id", "recovery_schema_id", mode="before"
+    )
     @classmethod
     def validate_exact_strings(cls, value: object) -> object:
         if value is not None and type(value) is not str:
@@ -283,7 +285,9 @@ class OperationQueueStore:
                     values,
                 )
             except sqlite3.IntegrityError as error:
-                raise BridgeError(ErrorCode.REQUEST_ID_REUSED, "queue request ID is already in use") from error
+                raise BridgeError(
+                    ErrorCode.REQUEST_ID_REUSED, "queue request ID is already in use"
+                ) from error
             row = connection.execute(
                 "SELECT * FROM operation_queue WHERE queue_sequence=?", (cursor.lastrowid,)
             ).fetchone()
@@ -304,7 +308,18 @@ class OperationQueueStore:
         *,
         root_key: str | None = None,
         states: frozenset[OperationQueueState] | None = None,
+        before_sequence: int | None = None,
+        limit: int | None = None,
+        descending: bool = False,
     ) -> tuple[OperationQueueRecord, ...]:
+        if before_sequence is not None and (
+            type(before_sequence) is not int or not 1 <= before_sequence <= 2**63 - 1
+        ):
+            raise _invalid_argument("queue sequence cursor must be a positive SQLite integer")
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 2**63 - 1):
+            raise _invalid_argument("queue list limit must be a positive SQLite integer")
+        if type(descending) is not bool:
+            raise _invalid_argument("queue list descending must be a boolean")
         clauses: list[str] = []
         values: list[object] = []
         if root_key is not None:
@@ -316,10 +331,22 @@ class OperationQueueStore:
                 return ()
             clauses.append("state IN (" + ",".join("?" for _ in validated_states) + ")")
             values.extend(state.value for state in validated_states)
+        if before_sequence is not None:
+            clauses.append("queue_sequence < ?")
+            values.append(before_sequence)
         where = "" if not clauses else " WHERE " + " AND ".join(clauses)
+        order = " DESC" if descending else " ASC"
+        row_limit = "" if limit is None else " LIMIT ?"
+        if limit is not None:
+            values.append(limit)
         with self._database._transaction(write=False) as connection:  # pyright: ignore[reportPrivateUsage]
             rows = connection.execute(
-                "SELECT * FROM operation_queue" + where + " ORDER BY queue_sequence", values
+                "SELECT * FROM operation_queue"
+                + where
+                + " ORDER BY queue_sequence"
+                + order
+                + row_limit,
+                values,
             ).fetchall()
             return tuple(self._record_from_row(row) for row in rows)
 
@@ -340,10 +367,13 @@ class OperationQueueStore:
         validated_root = self._validated_root_key(root_key)
         timestamp = self._validated_epoch(at_ms, "claim epoch")
         with self._database._transaction(write=True) as connection:  # pyright: ignore[reportPrivateUsage]
-            if connection.execute(
-                "SELECT 1 FROM operation_queue WHERE root_key=? AND state='active' LIMIT 1",
-                (validated_root,),
-            ).fetchone() is not None:
+            if (
+                connection.execute(
+                    "SELECT 1 FROM operation_queue WHERE root_key=? AND state='active' LIMIT 1",
+                    (validated_root,),
+                ).fetchone()
+                is not None
+            ):
                 return None
             row = connection.execute(
                 """
@@ -385,7 +415,9 @@ class OperationQueueStore:
             source=OperationQueueState.QUEUED,
         )
 
-    def complete(self, request_id: UUID, result_json: bytes, *, at_ms: int) -> OperationQueueRecord | None:
+    def complete(
+        self, request_id: UUID, result_json: bytes, *, at_ms: int
+    ) -> OperationQueueRecord | None:
         return self._transition_terminal(
             request_id,
             target=OperationQueueState.COMPLETED,
@@ -395,7 +427,9 @@ class OperationQueueStore:
             source=OperationQueueState.ACTIVE,
         )
 
-    def reject(self, request_id: UUID, error_json: bytes, *, at_ms: int) -> OperationQueueRecord | None:
+    def reject(
+        self, request_id: UUID, error_json: bytes, *, at_ms: int
+    ) -> OperationQueueRecord | None:
         return self._transition_terminal(
             request_id,
             target=OperationQueueState.REJECTED,
@@ -418,7 +452,9 @@ class OperationQueueStore:
             source=OperationQueueState.QUEUED,
         )
 
-    def quarantine(self, request_id: UUID, error_json: bytes, *, at_ms: int) -> OperationQueueRecord | None:
+    def quarantine(
+        self, request_id: UUID, error_json: bytes, *, at_ms: int
+    ) -> OperationQueueRecord | None:
         return self._transition_terminal(
             request_id,
             target=OperationQueueState.QUARANTINED,
@@ -618,6 +654,8 @@ class OperationQueueStore:
 
     @staticmethod
     def _validated_states(value: frozenset[OperationQueueState]) -> tuple[OperationQueueState, ...]:
-        if type(value) is not frozenset or any(type(state) is not OperationQueueState for state in value):
+        if type(value) is not frozenset or any(
+            type(state) is not OperationQueueState for state in value
+        ):
             raise _invalid_argument("queue states must be an exact frozenset of queue states")
         return tuple(sorted(value, key=lambda state: state.value))

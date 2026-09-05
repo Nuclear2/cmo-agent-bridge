@@ -140,6 +140,36 @@ def test_claim_is_isolated_per_game_root(tmp_path: Path) -> None:
     assert store.claim_next(root_key=other_root, at_ms=113) is None
 
 
+def test_list_applies_root_state_cursor_and_limit_in_sql(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path / "state.sqlite3")
+    records = [store.enqueue(_queued_record(request_id=uuid4())) for _ in range(8)]
+    other = store.enqueue(_queued_record(request_id=uuid4(), root_key="b" * 64))
+    assert store.cancel_queued(records[4].request_id, at_ms=110) is not None
+    parsed: list[int] = []
+    original = store._record_from_row  # pyright: ignore[reportPrivateUsage]
+
+    def tracked(row: sqlite3.Row) -> OperationQueueRecord:
+        record = original(row)
+        parsed.append(record.queue_sequence)
+        return record
+
+    monkeypatch.setattr(store, "_record_from_row", tracked)
+    page = store.list(
+        root_key=ROOT_KEY,
+        states=frozenset({OperationQueueState.QUEUED}),
+        before_sequence=7,
+        limit=2,
+        descending=True,
+    )
+    assert [item.queue_sequence for item in page] == [6, 4]
+    # Parsing is downstream of fetchall: skipped history was not materialized.
+    assert parsed == [6, 4]
+    assert other.request_id not in {item.request_id for item in page}
+    assert [item.queue_sequence for item in store.list(root_key=ROOT_KEY)] == list(range(1, 9))
+
+
 def test_cancel_is_queued_only_and_terminal_rows_are_immutable(tmp_path: Path) -> None:
     store = _store(tmp_path / "state.sqlite3")
     request_id = uuid4()
@@ -189,7 +219,9 @@ def test_reject_queued_is_explicit_and_does_not_reject_active(tmp_path: Path) ->
     assert rejected.error_json == b'{"code":"REJECTED"}'
 
 
-def test_enqueue_rejects_duplicate_request_id_and_noncanonical_public_arguments(tmp_path: Path) -> None:
+def test_enqueue_rejects_duplicate_request_id_and_noncanonical_public_arguments(
+    tmp_path: Path,
+) -> None:
     store = _store(tmp_path / "state.sqlite3")
     request_id = uuid4()
     store.enqueue(_queued_record(request_id=request_id))

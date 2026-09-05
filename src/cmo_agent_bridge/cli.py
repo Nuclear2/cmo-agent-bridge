@@ -13,6 +13,7 @@ from pydantic import JsonValue
 from cmo_agent_bridge import __version__
 from cmo_agent_bridge.application.queue_models import QueueWaitResult, QueuedOperationReceipt
 from cmo_agent_bridge.bootstrap import (
+    END_ACTION_SCRIPT,
     POLL_ACTION_SCRIPT,
     build_application_runtime,
     build_offline_maintenance_runtime,
@@ -133,9 +134,12 @@ def prepare(
             "inbox_path": str(prepared.paths.inbox),
             "poll_path": str(prepared.poll_path),
             "lua_action": POLL_ACTION_SCRIPT,
+            "end_capture_lua_action": END_ACTION_SCRIPT,
+            "end_capture_trigger": "ScenEnded",
             "next_step": (
-                "Attach lua_action to a repeatable event with a Regular Time trigger "
-                "in the CMO scenario editor."
+                "Attach lua_action to a repeatable Regular Time event and end_capture_lua_action "
+                "to a separate active, non-repeatable ScenEnded event (100% probability, "
+                "no conditions) in the CMO scenario editor."
             ),
         }
     )
@@ -289,6 +293,20 @@ def request_cancel(
     _emit(result.model_dump(mode="json"))
 
 
+@app.command("scenario-end-report")
+def scenario_end_report(
+    game_root: Path | None = typer.Option(None, "--game-root"),
+) -> None:
+    """Read the last bound run's recorded ScenEnded report without resuming CMO."""
+    try:
+        manager = McpRuntimeManager(game_root=game_root)
+        result = asyncio.run(manager.scenario_end_report_get())
+    except BridgeError as error:
+        _fail(error, exit_code=2)
+        return
+    _emit(result.model_dump(mode="json"))
+
+
 @app.command("queue-status")
 def queue_status(
     game_root: Path | None = typer.Option(None, "--game-root"),
@@ -377,9 +395,7 @@ def abandon_obsolete_quarantine(
         if confirmation_token is None:
             result = asyncio.run(runtime.obsolete_quarantine.preview())
         else:
-            result = asyncio.run(
-                runtime.obsolete_quarantine.confirm(confirmation_token)
-            )
+            result = asyncio.run(runtime.obsolete_quarantine.confirm(confirmation_token))
     except BridgeError as error:
         _fail(error, exit_code=1)
         return

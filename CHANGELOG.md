@@ -2,7 +2,39 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
-## [Unreleased]
+## [0.8.0] - 2026-09-05 (Preview)
+
+已在 Build 1868 完成本机时间控制与自然终局冒烟。
+自然终局记录需先确认 CMO 的 Scenario End 通知；事件强制结束、真实全灭和保存重载尚待实机覆盖。
+
+### Added
+
+- 新增独立 `ScenEnded` 记录入口与宿主工具 `cmo_scenario_end_report_get`（CLI：
+  `scenario-end-report`）。结束后可读取最后成功握手场次的结束事件快照，无需再次推进时间。
+  快照包含场次身份、采集时刻、各阵营战损、消耗和得分；缺失数据标为 partial/unavailable，
+  不将未知得分当作 0，不承诺先于/晚于想定作者的其它结束动作。
+- `prepare` 同时部署终局脚本并输出两个事件的 Lua action。README、快速开始和 Skill 指导
+  玩家在无事件的白板想定中一次性挂好 Regular Time 命令事件与独立 ScenEnded 记录事件。
+  已有命令轮询时，Agent 在连接成功后的首次态势读取窗口内检查、补挂终局事件；玩家确认
+  已挂好则跳过检查。保留原有连接诊断、握手和恢复流程，不额外反复释放时间，不自动保存想定。
+
+### Fixed
+
+- 时间状态读取移除重复控件扫描，时间修改复用已核验的动作结果。倍率控件搜索优先限定在
+  目标控件及同进程弹出窗口；超时保留阶段、耗时、关联 ID 及操作可能生效的证据。
+- 单位条令/WRA 支持仅以单位 GUID 定位；MCP schema 明示 scope 条件必填、互斥关系，
+  `full_wra` 不再容易被误解为可省略目标。WRA 仍要求接触目标或目标类别二选一。
+- 修正倍率控件比较使用错误 UIA 类型的问题；回归测试通过本机反射核验方法签名。
+- RegularTime 的 `Interval=0` 可正常通过校验；schema 和说明明确其为 1 秒预设编码，
+  不是零秒，五分钟示例也改用预设编码 5。
+
+### Changed
+
+- 公共 `cmo_request_list` 默认最近 50 项，全部公开列表均按新到旧排列；支持 `states`、
+  `cursor`/`next_cursor` 和显式 `limit=null` 全量查询，筛选和限制在 SQL 执行。内部 FIFO 和
+  pulse 的完整待执行检查不变。Skill 明确 pulse 必须使用完整 queued/active 集合。
+- 运行中的单纯改速优先使用已有 Lua 工具；减少重复显式 UI 状态查询，仍保留同步读取的暂停
+  检查和错误恢复。未增加高倍速自动检查点或常驻 UI 进程。
 
 ## [0.7.3] - 2026-08-13 (Preview)
 
@@ -541,6 +573,7 @@ CMO Build 1868 下 Mission Size、响应导出锚点和 WeaponAllocation 返回�
 - 自动多任务分配队列、生成后航路点编辑、operation planner 全字段和完整 zone object 编辑尚未覆盖。
 - 已验证 CMO Build 1868；其他 build 需要重新进行兼容性验证。
 
+[0.8.0]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.8.0
 [0.7.3]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.7.3
 [0.7.2]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.7.2
 [0.7.1]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.7.1

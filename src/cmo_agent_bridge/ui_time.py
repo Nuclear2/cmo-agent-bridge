@@ -5,12 +5,14 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from importlib.resources import as_file, files
 from pathlib import Path
 from typing import Protocol, cast
+from uuid import uuid4
 
 from cmo_agent_bridge.errors import BridgeError, ErrorCode
 from cmo_agent_bridge.transports.file_bridge.process_guard import (
@@ -70,6 +72,53 @@ class UiTimeProcessResult:
     stderr: bytes
 
 
+class UiTimeProcessTimeout(TimeoutError):
+    """A killed helper's diagnostic output, never evidence of a successful action."""
+
+    def __init__(self, *, stderr: bytes) -> None:
+        super().__init__("UI time helper exceeded its deadline")
+        self.stderr = stderr
+
+
+_TRACE_PREFIX = "CMO_UI_TIME_TRACE "
+
+
+def _helper_diagnostics(stderr: bytes, *, trace_id: str) -> tuple[dict[str, object], str]:
+    """Accept only this invocation's bounded phase records; preserve unexpected stderr."""
+
+    latest: dict[str, object] = {}
+    phases: list[dict[str, object]] = []
+    unexpected: list[str] = []
+    for line in stderr.decode("utf-8", errors="replace").splitlines():
+        try:
+            if not line.startswith(_TRACE_PREFIX):
+                raise ValueError
+            decoded = cast(object, json.loads(line[len(_TRACE_PREFIX) :]))
+            if type(decoded) is not dict:
+                raise ValueError
+            record = cast(dict[str, object], decoded)
+            if (
+                set(record) != {"trace_id", "phase", "elapsed_seconds", "action_status"}
+                or record["trace_id"] != trace_id
+                or not isinstance(record["phase"], str)
+                or type(record["elapsed_seconds"]) not in (int, float)
+                or record["action_status"] not in ("not_attempted", "possibly_applied", "verified")
+            ):
+                raise ValueError
+            latest = {
+                "trace_id": record["trace_id"],
+                "phase": record["phase"],
+                "helper_elapsed_seconds": record["elapsed_seconds"],
+                "action_status": record["action_status"],
+            }
+            phases.append(latest.copy())
+        except (ValueError, TypeError):
+            unexpected.append(line)
+    if phases:
+        latest["phase_history"] = phases[-64:]
+    return latest, "\n".join(unexpected)
+
+
 class UiTimeProcessRunner(Protocol):
     async def __call__(
         self,
@@ -95,15 +144,18 @@ async def _run_process(
         stderr=subprocess.PIPE,
         creationflags=creationflags,
     )
+    # Shield the pipe reader so timeout cancellation does not discard already-read
+    # phase records. The helper is still killed at the original deadline.
+    communication = asyncio.create_task(process.communicate())
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout_seconds)
-    except TimeoutError:
+        stdout, stderr = await asyncio.wait_for(asyncio.shield(communication), timeout_seconds)
+    except TimeoutError as error:
         process.kill()
-        await process.communicate()
-        raise
+        _stdout, stderr = await communication
+        raise UiTimeProcessTimeout(stderr=stderr) from error
     except asyncio.CancelledError:
         process.kill()
-        await process.communicate()
+        await communication
         raise
     return UiTimeProcessResult(
         returncode=process.returncode if process.returncode is not None else -1,
@@ -347,6 +399,8 @@ class UiTimeController:
         *,
         rate: TimeRate | None = None,
     ) -> UiTimeState:
+        started_at = time.monotonic()
+        trace_id = uuid4().hex
         process = require_single_instance(self._process_inspector, self._command_exe)
         powershell = self._powershell_executable or shutil.which("powershell.exe")
         powershell = powershell or shutil.which("pwsh.exe")
@@ -377,6 +431,8 @@ class UiTimeController:
                     str(int(process.create_time * 1000)),
                     "-Action",
                     action,
+                    "-TraceId",
+                    trace_id,
                 ]
                 if rate is not None:
                     command.extend(("-RateCode", str(rate.value)))
@@ -386,10 +442,29 @@ class UiTimeController:
                     timeout_seconds=self._timeout_seconds,
                 )
         except TimeoutError as error:
+            diagnostics, unexpected_stderr = _helper_diagnostics(
+                error.stderr if isinstance(error, UiTimeProcessTimeout) else b"",
+                trace_id=trace_id,
+            )
+            details: dict[str, object] = {
+                "action": action,
+                "timeout_seconds": self._timeout_seconds,
+                "trace_id": trace_id,
+                "phase": "helper_start",
+                "elapsed_seconds": time.monotonic() - started_at,
+                # A helper without a phase record might already have acted.
+                "action_status": "not_attempted" if action == "get" else "possibly_applied",
+            }
+            details.update(diagnostics)
+            details["action_may_have_applied"] = (
+                action != "get" and details["action_status"] != "not_attempted"
+            )
+            if unexpected_stderr:
+                details["stderr"] = unexpected_stderr
             raise BridgeError(
                 ErrorCode.REQUEST_TIMEOUT,
                 "CMO UI time control timed out",
-                {"action": action, "timeout_seconds": self._timeout_seconds},
+                details,
             ) from error
         except OSError as error:
             raise _bridge_failure(
@@ -410,7 +485,7 @@ class UiTimeController:
                 },
             )
 
-        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        diagnostics, stderr = _helper_diagnostics(result.stderr, trace_id=trace_id)
         try:
             decoded = cast(object, json.loads(result.stdout.decode("utf-8-sig")))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -426,7 +501,9 @@ class UiTimeController:
             )
         payload = cast(dict[str, object], decoded)
         if result.returncode != 0 or payload.get("ok") is not True:
-            raise _parse_error_payload(payload, returncode=result.returncode, stderr=stderr)
+            error = _parse_error_payload(payload, returncode=result.returncode, stderr=stderr)
+            details = {**diagnostics, **error.details, "trace_id": trace_id, "action": action}
+            raise BridgeError(error.code, error.message, details) from error
         if stderr:
             raise _bridge_failure(
                 "CMO UI time helper wrote unexpected diagnostic output",

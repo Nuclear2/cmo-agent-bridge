@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
+import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 import pytest
@@ -13,6 +17,8 @@ from cmo_agent_bridge.ui_time import (
     TimeRate,
     UiTimeController,
     UiTimeProcessResult,
+    UiTimeProcessTimeout,
+    _run_process,  # pyright: ignore[reportPrivateUsage] -- exercise actual pipe cancellation
 )
 
 
@@ -367,6 +373,100 @@ async def test_timeout_is_reported_without_parsing_an_unknown_outcome(tmp_path: 
     assert actions == ["play-1x", "pause"]
 
 
+@pytest.mark.parametrize("action", ["get", "set-rate"])
+@pytest.mark.parametrize("status", ["not_attempted", "possibly_applied", "verified"])
+async def test_timeout_preserves_last_phase_and_mutation_ambiguity(
+    tmp_path: Path, action: str, status: str
+) -> None:
+    process = _process(tmp_path)
+
+    async def runner(
+        command: Sequence[str], *, cwd: Path, timeout_seconds: float
+    ) -> UiTimeProcessResult:
+        del cwd, timeout_seconds
+        trace_id = command[command.index("-TraceId") + 1]
+        record = {
+            "trace_id": trace_id,
+            "phase": "restore_foreground" if status == "verified" else "select_rate",
+            "elapsed_seconds": 0.7,
+            "action_status": status,
+        }
+        raise UiTimeProcessTimeout(stderr=("CMO_UI_TIME_TRACE " + json.dumps(record)).encode())
+
+    controller = UiTimeController(
+        process.executable,
+        process_inspector=_Inspector((process,)),
+        runner=runner,
+        powershell_executable="powershell.exe",
+    )
+    with pytest.raises(BridgeError) as caught:
+        if action == "get":
+            await controller.get_state()
+        else:
+            await controller.set_rate(TimeRate.X15)
+
+    details = caught.value.details
+    assert caught.value.code is ErrorCode.REQUEST_TIMEOUT
+    assert details["action"] == action
+    assert details["action_status"] == status
+    assert details["phase"] == ("restore_foreground" if status == "verified" else "select_rate")
+    assert details["helper_elapsed_seconds"] == 0.7
+    assert details["action_may_have_applied"] is (action != "get" and status != "not_attempted")
+    assert len(str(details["trace_id"])) == 32
+
+
+@pytest.mark.parametrize("unexpected", ["", "unrecognized diagnostic", "CMO_UI_TIME_TRACE {}"])
+async def test_success_accepts_only_correlated_phase_records(
+    tmp_path: Path, unexpected: str
+) -> None:
+    process = _process(tmp_path)
+
+    async def runner(
+        command: Sequence[str], *, cwd: Path, timeout_seconds: float
+    ) -> UiTimeProcessResult:
+        del cwd, timeout_seconds
+        result = _success(process)
+        record = {
+            "trace_id": command[command.index("-TraceId") + 1],
+            "phase": "complete",
+            "elapsed_seconds": 0.1,
+            "action_status": "verified",
+        }
+        return UiTimeProcessResult(
+            returncode=0,
+            stdout=result.stdout,
+            stderr=("CMO_UI_TIME_TRACE " + json.dumps(record) + "\n" + unexpected).encode(),
+        )
+
+    controller = UiTimeController(
+        process.executable,
+        process_inspector=_Inspector((process,), (process,)),
+        runner=runner,
+        powershell_executable="powershell.exe",
+    )
+    if unexpected:
+        with pytest.raises(BridgeError, match="unexpected diagnostic output"):
+            await controller.get_state()
+    else:
+        assert (await controller.get_state()).state is SimulationRunState.PAUSED
+
+
+async def test_process_timeout_retains_diagnostics_written_before_deadline(tmp_path: Path) -> None:
+    # A standalone Python child exercises pipe cancellation; this never opens CMO or UIA.
+    with pytest.raises(UiTimeProcessTimeout) as caught:
+        await _run_process(
+            [
+                sys.executable,
+                "-c",
+                "import sys,time; sys.stderr.write('phase before blocking\\n'); "
+                "sys.stderr.flush(); time.sleep(60)",
+            ],
+            cwd=tmp_path,
+            timeout_seconds=1.0,
+        )
+    assert b"phase before blocking" in caught.value.stderr
+
+
 async def test_failed_1x_release_and_failed_safety_pause_report_unknown_run_state(
     tmp_path: Path,
 ) -> None:
@@ -510,3 +610,67 @@ def test_packaged_helper_restores_only_from_cmo_with_detached_input_fallback() -
     assert restore.count("$false") >= 2
     assert restore.index("finally") < restore.rindex("$false")
     assert "AutomationElement]::FromHandle($OriginalForeground)" not in restore
+
+
+def test_helper_read_and_rate_search_avoid_redundant_or_desktop_subtree_scans() -> None:
+    script = (
+        Path(__file__).parents[2] / "src/cmo_agent_bridge/host_assets/ui_time_controller.ps1"
+    ).read_text(encoding="utf-8")
+    assert "$verified = $context" in script
+    assert 'if ($Action -eq "get")' in script
+    assert "if ($matches.Count -eq 0)" in script
+    assert "SelectionContainer" in script
+    desktop_search = script[script.index("::RootElement.FindAll(") :]
+    assert desktop_search.lstrip().startswith(
+        "::RootElement.FindAll(\n                [Windows.Automation.TreeScope]::Children"
+    )
+    assert "[Console]::Error.Flush()" in script
+    assert script.index('Write-Phase "select_rate"') < script.index(
+        "([Windows.Automation.SelectionItemPattern]$selectionObject).Select()"
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="validates installed Windows UI Automation API")
+def test_helper_comparison_calls_resolve_to_real_uia_methods() -> None:
+    """Parse the actual helper and reflect its calls; never instantiate UI or access CMO."""
+
+    powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+    if powershell is None:
+        pytest.skip("PowerShell is unavailable")
+    path = Path(__file__).parents[2] / "src/cmo_agent_bridge/host_assets/ui_time_controller.ps1"
+    script = r"""
+        $ErrorActionPreference = 'Stop'
+        Add-Type -AssemblyName UIAutomationClient
+        $tokens = $null
+        $parseErrors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+            $env:CMO_UI_HELPER_TEST_PATH, [ref]$tokens, [ref]$parseErrors)
+        if ($parseErrors.Count) { throw 'Helper contains PowerShell syntax errors' }
+        $calls = @($ast.FindAll({ param($node)
+            $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+            $node.Static -and $node.Member.Value -eq 'Compare'
+        }, $true))
+        if ($calls.Count -ne 2) { throw 'Expected both combo and popup identity comparisons' }
+        foreach ($call in $calls) {
+            $type = $call.Expression.TypeName.GetReflectionType()
+            if ($null -eq $type) { throw 'Comparison declaring type was not found' }
+            $method = $type.GetMethod('Compare', [type[]]@(
+                [Windows.Automation.AutomationElement],
+                [Windows.Automation.AutomationElement]))
+            if ($null -eq $method -or -not $method.IsStatic -or
+                $method.ReturnType -ne [bool] -or $call.Arguments.Count -ne 2) {
+                throw ('Missing static bool Compare(AutomationElement, AutomationElement): ' + $type)
+            }
+        }
+        [Console]::Out.Write('validated 2 UIA comparison signatures')
+    """
+    result = subprocess.run(
+        [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        env={**os.environ, "CMO_UI_HELPER_TEST_PATH": str(path)},
+        capture_output=True,
+        timeout=15,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert result.stdout == b"validated 2 UIA comparison signatures"

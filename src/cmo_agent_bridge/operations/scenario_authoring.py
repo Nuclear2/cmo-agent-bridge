@@ -99,7 +99,6 @@ EventActionType: TypeAlias = Literal[
 ]
 EventComponentType: TypeAlias = EventTriggerType | EventConditionType | EventActionType
 StrictNonNegativeInt: TypeAlias = Annotated[StrictInt, Field(ge=0)]
-StrictPositiveInt: TypeAlias = Annotated[StrictInt, Field(ge=1)]
 StrictNumber: TypeAlias = StrictInt | StrictFloat
 StrictPercent: TypeAlias = Annotated[StrictNumber, Field(ge=0, le=100)]
 EventArea: TypeAlias = Annotated[list[NonEmptyStr], Field(min_length=1)]
@@ -301,7 +300,14 @@ class EventRandomTimeTriggerParameters(EventParameterModel):
 
 
 class EventRegularTimeTriggerParameters(EventParameterModel):
-    interval: StrictPositiveInt | NonEmptyStr | None = Field(default=None, alias="Interval")
+    interval: StrictNonNegativeInt | NonEmptyStr | None = Field(
+        default=None,
+        alias="Interval",
+        description=(
+            "CMO interval preset code, not seconds: 0=1 second, 1=5 seconds, "
+            "2=15 seconds, 5=5 minutes. Non-empty string inputs are preserved unchanged."
+        ),
+    )
 
 
 class EventScenEndedTriggerParameters(EventParameterModel):

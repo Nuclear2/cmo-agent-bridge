@@ -264,8 +264,14 @@ class _FakeQueueService:
         self.calls.append(("wait", (request_id, timeout_seconds)))
         return QueueWaitResult(operation=self.status, timed_out=True)
 
-    def list(self, *, limit: int | None = None) -> QueuedOperationList:
-        self.calls.append(("list", limit))
+    def list(
+        self,
+        *,
+        limit: int | None = 50,
+        states: frozenset[OperationQueueState] | None = None,
+        cursor: int | None = None,
+    ) -> QueuedOperationList:
+        self.calls.append(("list", (limit, states, cursor)))
         return QueuedOperationList(items=(self.status,))
 
     def cancel(self, *, request_id: UUID) -> CancelQueuedOperationResult:
@@ -725,7 +731,7 @@ async def test_queue_surface_delegates_and_wakes_worker(
     receipt = await manager.submit("mission.create", {"side": "Blue"})
     status = await manager.queue_get(_QUEUE_REQUEST_ID)
     waited = await manager.queue_wait(_QUEUE_REQUEST_ID, 0.5)
-    listed = await manager.queue_list(10)
+    listed = await manager.queue_list(10, states=frozenset({OperationQueueState.QUEUED}), cursor=20)
     cancelled = await manager.queue_cancel(_QUEUE_REQUEST_ID)
     summary = await manager.queue_summary()
 
@@ -739,7 +745,7 @@ async def test_queue_surface_delegates_and_wakes_worker(
         ("submit", ("mission.create", {"side": "Blue"})),
         ("get", _QUEUE_REQUEST_ID),
         ("wait", (_QUEUE_REQUEST_ID, 0.5)),
-        ("list", 10),
+        ("list", (10, frozenset({OperationQueueState.QUEUED}), 20)),
         ("cancel", _QUEUE_REQUEST_ID),
         ("summary", None),
     ]

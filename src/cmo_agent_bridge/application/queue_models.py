@@ -29,6 +29,8 @@ _TERMINAL_STATES = frozenset(
     }
 )
 
+QueueStateName = Literal["queued", "active", "completed", "rejected", "cancelled", "quarantined"]
+
 
 class QueueError(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
@@ -148,6 +150,11 @@ class QueuedOperationList(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     items: tuple[QueuedOperationStatus, ...]
+    next_cursor: StrictInt | None = Field(
+        default=None,
+        ge=1,
+        description="Exclusive sequence cursor for the next older page; null means no more matches.",
+    )
 
 
 class QueueSummary(BaseModel):
@@ -228,6 +235,9 @@ class QueueStore(Protocol):
         *,
         root_key: str | None = None,
         states: frozenset[QueuedOperationState] | None = None,
+        before_sequence: int | None = None,
+        limit: int | None = None,
+        descending: bool = False,
     ) -> tuple[QueuedOperationRecord, ...]: ...
 
     def head(self, *, root_key: str | None = None) -> QueuedOperationRecord | None: ...

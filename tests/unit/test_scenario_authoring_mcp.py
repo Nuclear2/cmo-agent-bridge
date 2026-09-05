@@ -324,6 +324,50 @@ async def test_event_component_schema_exposes_official_types_and_parameter_contr
     ]
     assert [0, 1000, 2000, 3000, 4000, 5000] in cargo_enums
 
+    regular_time = cast(dict[str, object], definitions["EventRegularTimeTriggerParameters"])
+    interval = cast(
+        dict[str, object], cast(dict[str, object], regular_time["properties"])["Interval"]
+    )
+    integer_interval = next(
+        cast(dict[str, object], branch)
+        for branch in cast(list[object], interval["anyOf"])
+        if cast(dict[str, object], branch).get("type") == "integer"
+    )
+    assert integer_interval["minimum"] == 0
+    assert "maximum" not in integer_interval
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["add", "update"])
+@pytest.mark.parametrize("interval", [0, "0"])
+async def test_regular_time_zero_preset_submits_unchanged(mode: str, interval: int | str) -> None:
+    application = _FakeApplication([])
+    server = _server(application)
+
+    await server.call_tool(
+        "cmo_event_component_set",
+        {
+            "kind": "trigger",
+            "mode": mode,
+            "component_id_or_name": "Every second",
+            "component_type": "RegularTime",
+            "parameters": {"Interval": interval},
+        },
+    )
+
+    assert application.submissions == [
+        _lua_call(
+            "ScenEdit_SetTrigger",
+            {
+                "mode": mode,
+                "component_id_or_name": "Every second",
+                "component_type": "RegularTime",
+                "new_description": None,
+                "parameters_json": json.dumps({"Interval": interval}, separators=(",", ":")),
+            },
+        )
+    ]
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

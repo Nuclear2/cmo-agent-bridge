@@ -48,7 +48,11 @@ from cmo_agent_bridge.operations.registry import (
 from cmo_agent_bridge.protocol.lua_delivery import render_idle_lua
 from cmo_agent_bridge.protocol.manifest import ManifestCatalog, ReleaseBinding
 from cmo_agent_bridge.protocol.runtime import RuntimeSnapshot
-from cmo_agent_bridge.runtime_bundle import create_runtime_snapshot, render_dispatcher
+from cmo_agent_bridge.runtime_bundle import (
+    create_runtime_snapshot,
+    render_dispatcher,
+    render_end_capture_entrypoint,
+)
 from cmo_agent_bridge.state.session_store import SessionStore
 from cmo_agent_bridge.state.models import HostRequestState
 from cmo_agent_bridge.state.non_effectful_resolution import (
@@ -71,10 +75,9 @@ from cmo_agent_bridge.transports.file_bridge.transport import FileBridgeTranspor
 
 
 POLL_ACTION_SCRIPT = "return ScenEdit_RunScript('CMOAgentBridge/inbox/request.lua')"
+END_ACTION_SCRIPT = "return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')"
 _POLL_FILE = (POLL_ACTION_SCRIPT + "\n").encode("ascii")
-_NON_EFFECTFUL_OPERATION_CLASSES = frozenset(
-    {OperationClass.STATUS, OperationClass.READ}
-)
+_NON_EFFECTFUL_OPERATION_CLASSES = frozenset({OperationClass.STATUS, OperationClass.READ})
 _MIGRATABLE_NON_EFFECTFUL_STATES = frozenset(
     {
         HostRequestState.PREPARED,
@@ -279,9 +282,7 @@ async def _prepare_bridge_locked(
         database = StateDatabase(paths.sqlite_file)
         database.initialize()
         queue_store = OperationQueueStore(database)
-        catalog = ManifestCatalog(
-            ReleaseBinding(snapshot=snapshot, registry=OPERATION_REGISTRY)
-        )
+        catalog = ManifestCatalog(ReleaseBinding(snapshot=snapshot, registry=OPERATION_REGISTRY))
         ledger = RequestLedger(database, catalog)
         nonterminal = queue_store.list(
             root_key=paths.root_key,
@@ -388,6 +389,11 @@ async def _prepare_bridge_locked(
             _POLL_FILE,
             retry_seconds=config.replace_retry_seconds,
         )
+        atomic_replace_bytes(
+            paths.lua_root / "on_scenario_ended.lua",
+            render_end_capture_entrypoint(snapshot, str(paths.import_export)),
+            retry_seconds=config.replace_retry_seconds,
+        )
         saved = store.save(
             config,
             replace_saved_game_root=replace_saved_game_root,
@@ -444,6 +450,16 @@ def build_application_runtime(
             ErrorCode.BRIDGE_NOT_PREPARED,
             "the installed CMO-side Lua runtime does not match this bridge release",
             {"dispatcher_path": str(dispatcher_path)},
+        )
+    end_path = paths.lua_root / "on_scenario_ended.lua"
+    if not end_path.is_file() or end_path.read_bytes() != render_end_capture_entrypoint(
+        snapshot,
+        str(paths.import_export),
+    ):
+        raise BridgeError(
+            ErrorCode.BRIDGE_NOT_PREPARED,
+            "the scenario end-capture entrypoint is missing or does not match this release",
+            {"end_capture_path": str(end_path)},
         )
 
     database = StateDatabase(paths.sqlite_file)

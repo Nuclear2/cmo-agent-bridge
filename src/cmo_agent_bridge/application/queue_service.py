@@ -137,12 +137,9 @@ class QueueService:
                     "quarantined_request_ids": [
                         str(request_id) for request_id in barrier_request_ids
                     ],
-                    "barrier_request_ids": [
-                        str(request_id) for request_id in barrier_request_ids
-                    ],
+                    "barrier_request_ids": [str(request_id) for request_id in barrier_request_ids],
                     "active_barriers": [
-                        item.model_dump(mode="json", warnings="error")
-                        for item in active_barriers
+                        item.model_dump(mode="json", warnings="error") for item in active_barriers
                     ],
                     "next_step": (
                         "Inspect cmo_queue_status.active_barriers. For a queue-backed "
@@ -230,13 +227,30 @@ class QueueService:
             )
         return self._status(record)
 
-    def list(self, *, limit: int | None = None) -> QueuedOperationList:
-        if limit is not None and (type(limit) is not int or limit < 1):
-            raise _invalid("queue list limit must be a positive integer")
-        records = self._queue_store.list(root_key=self._root_key)
-        if limit is not None:
-            records = records[:limit]
-        return QueuedOperationList(items=tuple(self._status(item) for item in records))
+    def list(
+        self,
+        *,
+        limit: int | None = 50,
+        states: frozenset[QueuedOperationState] | None = None,
+        cursor: int | None = None,
+    ) -> QueuedOperationList:
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 2**63 - 2):
+            raise _invalid(
+                "queue list limit must be a positive integer at most 9223372036854775806"
+            )
+        records = self._queue_store.list(
+            root_key=self._root_key,
+            states=states,
+            before_sequence=cursor,
+            limit=None if limit is None else limit + 1,
+            descending=True,
+        )
+        has_more = limit is not None and len(records) > limit
+        page = records[:limit] if limit is not None else records
+        return QueuedOperationList(
+            items=tuple(self._status(item) for item in page),
+            next_cursor=page[-1].queue_sequence if has_more else None,
+        )
 
     def list_nonterminal(self) -> QueuedOperationList:
         """Return only work that a simulation pulse could advance.
@@ -282,9 +296,7 @@ class QueueService:
         for ledger_record in candidates:
             queued = self._queue_store.get(ledger_record.request_id)
             queue_state = (
-                queued.state
-                if queued is not None and queued.root_key == self._root_key
-                else None
+                queued.state if queued is not None and queued.root_key == self._root_key else None
             )
             if not host_request_blocks_mutations(
                 ledger_record,

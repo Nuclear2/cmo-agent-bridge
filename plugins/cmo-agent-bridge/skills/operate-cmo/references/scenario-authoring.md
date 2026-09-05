@@ -4,6 +4,12 @@ Use this reference only after an explicit switch to `SCENARIO_AUTHOR` or `UMPIRE
 scenario construction, controlled state injection, event design, scoring, and playtesting. It
 does not make unavailable MCP tools callable.
 
+The fixed release-owned [end-capture setup](setup.md#ensure-the-end-capture-event) is a narrow
+infrastructure exception: it does not require an author/umpire mode switch. It permits no gameplay
+or scoring changes, arbitrary Lua, enemy ground-truth use, or automatic save/overwrite. Read-only,
+explicitly no-change, and ended-scenario report tasks do not authorize mounting a missing hook.
+All other authoring constraints below remain in force.
+
 Consult [tool-catalog.md](tool-catalog.md) before each stage:
 
 - `CURRENT`: use the named MCP tool.
@@ -68,17 +74,25 @@ Follow this order so later objects never depend on an unresolved earlier layer.
 Apply the same least-intervention time policy as live operations. Keep the current compression for
 routine bounded edits. Use temporary 1x only when several seconds of latency could invalidate the
 batch, and reserve a deliberate pause for a large dependent construction or a playtest decision
-window. For a paused batch, preserve state and rate, enqueue only independent work, list the queue,
+window. For a paused batch, preserve state and rate, enqueue only independent work, scan all
+non-terminal queue pages rather than only the default recent-history page,
 and pass every current non-terminal request UUID to a bounded 1x pulse. Verify results before each
 dependent create or link, then restore the state and rate the Agent changed.
 
-Use `cmo_time_set` for immediate host UI time control, including while polling is frozen.
-`cmo_scenario_time_compression_set` is a durable Lua mutation: it cannot execute while CMO is paused
-and must not be used as the mechanism that releases a paused authoring batch.
+Prefer `cmo_scenario_time_compression_set` for rate-only changes while running, and verify its
+completed queue result. Use `cmo_time_set` for pause/resume or a justified immediate host UI
+transition, including while polling is frozen. A queued Lua rate change cannot overtake earlier
+FIFO work and must not be used as the mechanism that releases a paused authoring batch.
 
 ### 1. Scenario settings and authoring baseline
 
 1. Open an unsaved working copy or create a recoverable save.
+   For a confirmed blank scenario with neither bridge event, guide the player once through both
+   events in [setup.md](setup.md#mount-the-two-bridge-events-in-cmo); prepare only deploys their
+   scripts. A failed connection does not establish that the scenario is blank: retain the normal
+   diagnose/prepare/handshake/pause/recovery procedure. A working command-polling connection is
+   required before the following MCP authoring reads; then apply the conditional
+   [end-capture check](setup.md#ensure-the-end-capture-event) within the existing first-read window.
 2. Read current scenario identity and timing with `cmo_scenario_get`.
 3. If editing an existing saved scenario, call `cmo_scenario_context_get` to audit its saved
    description, current selected side's briefing, and score thresholds. It cannot see unsaved
@@ -233,8 +247,10 @@ condition source supplied in `parameters` is free-form executable code. Linking 
 such a component can execute that code inside the local CMO process with scenario-Lua authority.
 Before creating it, save a scenario copy and review the complete source line by line. Keep the
 event inactive and non-repeatable by default, read back the exact normalized source and links, and
-activate only within the trusted `SCENARIO_AUTHOR` or `UMPIRE` scope. Never use this path in
-`LIVE_PLAYER`.
+activate only within the trusted `SCENARIO_AUTHOR` or `UMPIRE` scope. Do not use this authoring
+path in `LIVE_PLAYER`; only the fixed release-owned
+[end-capture setup](setup.md#ensure-the-end-capture-event) has a narrow infrastructure exception,
+not arbitrary Lua authoring or testing.
 
 ### 8. Special actions
 
@@ -274,6 +290,11 @@ activate only within the trusted `SCENARIO_AUTHOR` or `UMPIRE` scope. Never use 
    evidence.
 9. Test each scoring path once, repeat it when repeatability matters, and test failure cases that
    should not award points.
+10. Test natural expiry and authored termination with the separate `ScenEnded` capture installed.
+    Read `cmo_scenario_end_report_get` without resuming time. Its
+    `finality=scenario_end_event_snapshot` is the capture action's snapshot, not a promise that
+    other end-event actions finished first; compare with Player Evaluation when testing final
+    score and loss changes. Missing or mismatched capture is unavailable, never zero.
 
 ### 10. Playtest and release
 
@@ -319,8 +340,16 @@ condition, and action types can express the logic. When Lua is necessary:
 - return or log a clear result;
 - avoid depending on UI selection or editor-only temporary variables.
 
-For the bridge polling event itself, preserve the enabled repeatable Regular Time trigger and its
-Lua action from [setup.md](setup.md). Do not repurpose it for scenario gameplay.
+For the bridge itself, preserve the two separately linked events from
+[setup.md](setup.md#mount-the-two-bridge-events-in-cmo): enabled repeatable one-second Regular Time
+command polling, and enabled non-repeatable `ScenEnded` capture. Do not merge their triggers,
+manually execute the end capture, or repurpose either event for scoring or scenario gameplay.
+After a successful connection, if mounting has not been confirmed, follow
+[setup.md](setup.md#ensure-the-end-capture-event) to inspect and add a missing release-owned hook
+within the existing first situation-read/running window. Do not add repeated time releases for
+this check. The player's confirmation that both events are mounted can skip the extra check.
+Prepare does not edit the event graph; saving the hook is the user's choice, never an automatic
+save or overwrite.
 
 ## Design special actions
 
@@ -377,7 +406,8 @@ When official Lua supports a missing bridge operation:
 8. Record that the bridge has no one-call generic `lua.eval`/`lua.call` tool, but its author-only
    event and special-action tools can store and execute free-form Lua. Use those carriers only for
    the explicitly requested scenario artifact or umpire test after line-by-line review, inactive
-   creation, exact readback, and saved-copy testing; never use them in `LIVE_PLAYER` or as an
+   creation, exact readback, and saved-copy testing; in `LIVE_PLAYER`, only the fixed
+   [end-capture setup](setup.md#ensure-the-end-capture-event) is excepted. Never use them as an
    unreviewed generic escape hatch.
 
 Do not generate manual Lua for current title/timeline/weather, side, posture, relative-RP,
@@ -402,6 +432,7 @@ Use a fresh save and, preferably, a fresh agent task for each player-side test. 
 - event and scoring behavior under success, failure, and partial outcomes;
 - no hidden dependency on editor mode or author-only actions;
 - bridge polling after save/reload, a bounded Agent pulse, and resuming from a manual pause;
+- independent end capture after natural and event-driven termination without resuming time;
 - acceptable performance at intended time compression.
 
 Record defects by layer: data, geometry, mission, doctrine, event, scoring, bridge, or player
@@ -424,5 +455,7 @@ information. Fix the lowest causal layer rather than compensating with unrelated
 - [ ] Any remaining operation-planner, multi-mission, waypoint-mutation, or zone-object dependency
       is implemented manually and labeled, or removed from the design.
 - [ ] The polling event is enabled, repeatable, isolated from game logic, and survives save/reload.
+- [ ] A separate enabled, non-repeatable `ScenEnded` event records the end snapshot; its timing
+      and any remaining final-score uncertainty are verified and disclosed.
 - [ ] A clean player-perspective run is feasible without author information.
 - [ ] The working scenario is saved only after all intended changes and tests are complete.

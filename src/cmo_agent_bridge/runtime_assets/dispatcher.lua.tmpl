@@ -7425,7 +7425,9 @@ local function doctrine_wra_selector(arguments, for_set)
         selector.side = tostring(arguments.side_guid)
     elseif arguments.scope == "unit" then
         selector.guid = tostring(arguments.unit_guid)
-        selector.side = tostring(arguments.side_guid)
+        if arguments.side_guid ~= nil and arguments.side_guid ~= Json.null then
+            selector.side = tostring(arguments.side_guid)
+        end
     else
         error("unsupported WRA doctrine scope")
     end
@@ -8648,6 +8650,172 @@ local function emit_response(delivery, response_envelope)
     return export_cached_response(delivery, cached)
 end
 
+function UnitRead.capture_scenario_end(options)
+    -- This path is entered only by the dedicated ScenEnded action, not the inbox.
+    local binding = CMO_AGENT_BRIDGE_END_BINDING
+    if type(binding) ~= "table" or binding.runtime_tag ~= BRIDGE.runtime_tag then
+        print("CMO_AGENT_BRIDGE|END_CAPTURE_FAILED|no current bridge handshake")
+        return false
+    end
+    local scenario, lineage_id = scenario_context()
+    if lineage_id ~= binding.lineage_id then
+        print("CMO_AGENT_BRIDGE|END_CAPTURE_FAILED|scenario changed since handshake")
+        return false
+    end
+    if CMO_AGENT_BRIDGE_END_REPORT_DONE == binding.activation_id then
+        return true
+    end
+    local frozen = CMO_AGENT_BRIDGE_END_SNAPSHOT
+    if type(frozen) == "table" and frozen.activation_id == binding.activation_id then
+        return UnitRead.write_scenario_end_snapshot(options, binding, frozen)
+    end
+    local captured_at = Json.null
+    if type(os) == "table" and type(os.date) == "function" then
+        local ok, value = pcall(os.date, "!%Y-%m-%dT%H:%M:%SZ")
+        if ok then captured_at = value end
+    end
+    local report = Json.object({
+        format = "cmo-agent-bridge/scenario-end/1",
+        scenario_lineage_id = lineage_id,
+        activation_id = binding.activation_id,
+        runtime_tag = BRIDGE.runtime_tag,
+        source = "ScenEnded",
+        lifecycle = "ended",
+        finality = "scenario_end_event_snapshot",
+        termination_reason = Json.null,
+        scoring_thresholds = Json.null,
+        captured_at_utc = captured_at,
+        scenario = Json.object({
+            guid = text_or(safe_get(scenario, {"guid", "Guid", "GUID"}), lineage_id),
+            title = text_or(safe_get(scenario, {"Title", "title"}), ""),
+            file_name = text_or(safe_get(scenario, {"FileName", "filename"}), ""),
+            player_side_guid = nullable_text(safe_get(scenario, {"PlayerSide", "playerside"})),
+            current_time = nullable_text(safe_get(scenario, {"CurrentTime", "currenttime"})),
+            current_time_seconds = Json.null,
+        }),
+        sides = Json.array(),
+        errors = Json.array(),
+        complete = true,
+    })
+    local time_ok, sim_time = pcall(ScenEdit_CurrentTime)
+    sim_time = time_ok and tonumber(sim_time) or nil
+    if sim_time ~= nil and sim_time == sim_time and math.abs(sim_time) ~= math.huge then
+        report.scenario.current_time_seconds = sim_time
+    else
+        report.errors[#report.errors + 1] = "current scenario time unavailable"
+    end
+    local sides_ok, sides = pcall(VP_GetSides)
+    if not sides_ok or sides == nil then
+        report.errors[#report.errors + 1] = "VP_GetSides failed"
+        sides = {}
+    end
+    for _, side in pairs(sides) do
+        local guid = object_guid(side)
+        local item = Json.object({
+            side_guid = guid,
+            side_name = object_name(side),
+            losses_available = false,
+            losses = Json.array(),
+            expenditures = Json.array(),
+            score = Json.null,
+            errors = Json.array(),
+        })
+        local loss_ok, losses = pcall(function()
+            local raw_losses = UnitRead.side_loss_property(side, {"losses", "Losses"}, "losses")
+            local raw_exp = UnitRead.side_loss_property(side, {"expenditures", "Expenditures"}, "expenditures")
+            if raw_losses == nil or raw_exp == nil then
+                error("loss/expenditure collection not exposed at scenario end")
+            end
+            return {
+                losses = Json.array(UnitRead.normalized_side_loss_collection(raw_losses, "losses")),
+                expenditures = Json.array(UnitRead.normalized_side_loss_collection(raw_exp, "expenditures")),
+            }
+        end)
+        if loss_ok then
+            item.losses_available = true
+            item.losses = losses.losses
+            item.expenditures = losses.expenditures
+        else
+            item.errors[#item.errors + 1] = "losses: " .. tostring(losses)
+        end
+        local score_ok, score = pcall(ScenEdit_GetScore, guid)
+        if score_ok and type(score) == "number" and score == score
+            and math.abs(score) ~= math.huge and score == math.floor(score)
+        then
+            item.score = math.floor(score)
+        else
+            item.errors[#item.errors + 1] = "score unavailable"
+        end
+        report.sides[#report.sides + 1] = item
+    end
+    local encoded = Json.encode(report)
+    if #encoded > 1900000 then
+        print("CMO_AGENT_BRIDGE|END_CAPTURE_FAILED|report exceeds file budget")
+        return false
+    end
+    local side_selector = nil
+    for _, side in ipairs(report.sides) do
+        if side.side_guid ~= "" then
+            side_selector = side.side_guid
+            break
+        end
+    end
+    -- A native zero-unit export can write a valid file while returning zero.
+    -- Freeze before writing so an unconfirmed retry never recaptures later totals.
+    frozen = {
+        activation_id = binding.activation_id,
+        encoded = encoded,
+        side_selector = side_selector,
+    }
+    CMO_AGENT_BRIDGE_END_SNAPSHOT = frozen
+    return UnitRead.write_scenario_end_snapshot(options, binding, frozen)
+end
+
+function UnitRead.write_scenario_end_snapshot(options, binding, frozen)
+    local encoded = frozen.encoded
+    local stem = "CMOAgentBridge_End_" .. binding.activation_id
+    -- Use standard file IO only when this CMO sandbox already exposes it. Never
+    -- enable libraries or alter sandbox settings. Atomic rename keeps partial
+    -- writes out of the host reader's path, and also works with no surviving units.
+    if type(io) == "table" and type(io.open) == "function"
+        and type(os) == "table" and type(os.rename) == "function"
+        and type(options.output_directory) == "string"
+    then
+        local write_ok, written = pcall(function()
+            local path = options.output_directory .. "/" .. stem .. ".json"
+            local file = io.open(path .. ".tmp", "wb")
+            if file == nil then return false end
+            local ok, result = pcall(function() return file:write(encoded) end)
+            local closed = file:close()
+            if not ok or result == nil or closed == nil then return false end
+            return os.rename(path .. ".tmp", path) ~= nil
+        end)
+        if write_ok and written then
+            CMO_AGENT_BRIDGE_END_REPORT_DONE = binding.activation_id
+            return true
+        end
+    end
+    -- Retail builds can disable io. Export only the native Comments container;
+    -- never inspect, serialize, or invent a unit. The host validates whether a
+    -- complete file was produced, independently of the returned unit count.
+    local side_selector = frozen.side_selector
+    if side_selector == nil then
+        print("CMO_AGENT_BRIDGE|END_CAPTURE_FAILED|no native export side")
+        return false
+    end
+    local export_ok, count = pcall(ScenEdit_ExportInst, side_selector, {}, {
+            filename = stem .. ".inst",
+            name = "CMO Agent Bridge End Report",
+            comment = encoded,
+        })
+    if export_ok and tonumber(count) ~= nil and tonumber(count) > 0 then
+        CMO_AGENT_BRIDGE_END_REPORT_DONE = binding.activation_id
+        return true
+    end
+    print("CMO_AGENT_BRIDGE|END_CAPTURE_EXPORT_UNCONFIRMED|" .. tostring(count))
+    return false
+end
+
 local function dispatch()
     local delivery = CMO_AGENT_BRIDGE_DELIVERY
     if type(delivery) ~= "table" or delivery.delivery_kind ~= "request" then
@@ -8730,6 +8898,12 @@ local function dispatch()
             envelope(delivery, lineage_id, activation_id, scenario_time, Json.null, failure)
         )
     end
+
+    CMO_AGENT_BRIDGE_END_BINDING = {
+        lineage_id = lineage_id,
+        activation_id = activation_id,
+        runtime_tag = BRIDGE.runtime_tag,
+    }
 
     local handler
     local preflight
@@ -9196,4 +9370,7 @@ local function dispatch()
     )
 end
 
+if type(CMO_AGENT_BRIDGE_END_CAPTURE) == "table" then
+    return UnitRead.capture_scenario_end(CMO_AGENT_BRIDGE_END_CAPTURE)
+end
 return dispatch()

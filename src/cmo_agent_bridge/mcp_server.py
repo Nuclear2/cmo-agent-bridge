@@ -15,9 +15,11 @@ from cmo_agent_bridge.application.models import InvocationOutcome
 from cmo_agent_bridge.application.queue_models import (
     CancelQueuedOperationResult,
     QueueSummary,
+    QueueStateName,
     QueueWaitResult,
     QueuedOperationList,
     QueuedOperationReceipt,
+    QueuedOperationState,
     QueuedOperationStatus,
 )
 from cmo_agent_bridge.errors import BridgeError
@@ -112,6 +114,7 @@ from cmo_agent_bridge.operations.models import (
     WithdrawOnFuelUpdateValue,
 )
 from cmo_agent_bridge.scenario_authoring_mcp import register_scenario_authoring_tools
+from cmo_agent_bridge.scenario_end_report import ScenarioEndReportResult
 
 
 class ApplicationPort(Protocol):
@@ -137,7 +140,13 @@ class ApplicationPort(Protocol):
         timeout_seconds: float,
     ) -> QueueWaitResult: ...
 
-    async def queue_list(self, limit: int | None = None) -> QueuedOperationList: ...
+    async def queue_list(
+        self,
+        limit: int | None = 50,
+        *,
+        states: frozenset[QueuedOperationState] | None = None,
+        cursor: int | None = None,
+    ) -> QueuedOperationList: ...
 
     async def queue_cancel(self, request_id: UUID) -> CancelQueuedOperationResult: ...
 
@@ -159,6 +168,8 @@ class McpApplicationPort(ApplicationPort, Protocol):
     ) -> McpBridgePrepareResult: ...
 
     async def scenario_context_get(self) -> ScenarioContextResult: ...
+
+    async def scenario_end_report_get(self) -> ScenarioEndReportResult: ...
 
     async def message_log_status(self) -> MessageLogStatusResult: ...
 
@@ -315,6 +326,43 @@ def _queued_mutation_description(description: str) -> str:
     )
 
 
+def _doctrine_selector_json_schema(*, wra: bool) -> dict[str, Any]:
+    """Expose cross-field selectors without changing the flat public arguments."""
+    scope_branches: list[dict[str, Any]] = []
+    for scope, required, forbidden in (
+        ("side", ["side_guid"], ["unit_guid", "mission_guid"]),
+        ("unit", ["unit_guid"], ["mission_guid"]),
+        ("mission", ["side_guid", "mission_guid"], ["unit_guid"]),
+    ):
+        properties: dict[str, Any] = {"scope": {"const": scope}}
+        properties.update({name: {"type": "string", "minLength": 1} for name in required})
+        properties.update({name: {"type": "null"} for name in forbidden})
+        scope_branches.append({"required": required, "properties": properties})
+    constraints: list[dict[str, Any]] = [{"oneOf": scope_branches}]
+    if wra:
+        constraints.append(
+            {
+                "oneOf": [
+                    {
+                        "required": ["contact_guid"],
+                        "properties": {
+                            "contact_guid": {"type": "string", "minLength": 1},
+                            "target_type": {"type": "null"},
+                        },
+                    },
+                    {
+                        "required": ["target_type"],
+                        "properties": {
+                            "target_type": {"type": ["string", "integer"]},
+                            "contact_guid": {"type": "null"},
+                        },
+                    },
+                ]
+            }
+        )
+    return {"allOf": constraints}
+
+
 def _require_strict_mcp_inputs(server: FastMCP[None]) -> None:
     """Make JSON scalar validation match the registered public schemas."""
 
@@ -326,6 +374,15 @@ def _require_strict_mcp_inputs(server: FastMCP[None]) -> None:
             "strict": True,
             "allow_inf_nan": False,
         }
+        if tool.name in {
+            "cmo_doctrine_get",
+            "cmo_doctrine_set",
+            "cmo_doctrine_wra_get",
+            "cmo_doctrine_wra_set",
+        }:
+            argument_model.model_config["json_schema_extra"] = _doctrine_selector_json_schema(
+                wra="_wra_" in tool.name
+            )
         argument_model.model_rebuild(force=True)
         tool.parameters = argument_model.model_json_schema(by_alias=True)
 
@@ -607,10 +664,35 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
     )
 
     async def request_list(
-        limit: Annotated[int | None, Field(ge=1)] = None,
+        limit: Annotated[
+            int | None,
+            Field(
+                ge=1,
+                le=2**63 - 2,
+                description="Maximum returned items; null explicitly lists all matches.",
+            ),
+        ] = 50,
+        states: Annotated[
+            list[QueueStateName] | None,
+            Field(description="Filter by these states; null includes all states, [] matches none."),
+        ] = None,
+        cursor: Annotated[
+            int | None,
+            Field(
+                ge=1,
+                le=2**63 - 1,
+                description="Use next_cursor from the prior page to fetch older sequences.",
+            ),
+        ] = None,
     ) -> QueuedOperationList:
         try:
-            return await application.queue_list(limit)
+            return await application.queue_list(
+                limit,
+                states=None
+                if states is None
+                else frozenset(QueuedOperationState(item) for item in states),
+                cursor=cursor,
+            )
         except BridgeError as error:
             raise _bridge_tool_error(error) from error
 
@@ -618,7 +700,14 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         request_list,
         name="cmo_request_list",
         title="List queued CMO requests",
-        description="List durable CMO mutation requests in submission order.",
+        description=(
+            "List durable CMO mutation requests newest first, defaulting to the latest 50. "
+            "Pass next_cursor as cursor with the same states filter for each older page until "
+            "next_cursor is null. Explicit limit=null returns every matching request. "
+            "For simulation_pulse, use states=['queued','active'] and limit=null or collect ALL "
+            "pages; a recent-history page is not the complete pending queue. States may change "
+            "between pages; pulse independently rechecks the complete pending queue before release."
+        ),
         annotations=_read_only_annotations(),
         structured_output=True,
     )
@@ -670,6 +759,31 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         description=(
             "Return metadata, time state, and the current player-side GUID for the loaded CMO "
             "scenario. Resolve that GUID through cmo_side_list before live-player operations."
+        ),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def scenario_end_report_get() -> ScenarioEndReportResult:
+        try:
+            return await application.scenario_end_report_get()
+        except BridgeError as error:
+            raise _bridge_tool_error(error) from error
+
+    server.add_tool(
+        scenario_end_report_get,
+        name="cmo_scenario_end_report_get",
+        title="Read recorded scenario end report",
+        description=(
+            "Read the ScenEnded snapshot for the last successful bridge handshake from local "
+            "files, including losses, expenditures and scores. Works after time stops; never "
+            "resumes CMO or polls Lua. Requires the separate end-capture event to have run. "
+            "CMO may defer that event until the player clicks OK on its Scenario End notice; "
+            "if that notice is present and the report unavailable, ask for acknowledgement "
+            "then read again, without resuming or re-handshaking. "
+            "Unavailable does not mean running, paused, or zero losses. The snapshot is not a "
+            "fresh identity check after loading another scenario; later author end-actions may "
+            "change totals. Use for post-action review, not continuing combat intelligence."
         ),
         annotations=_read_only_annotations(),
         structured_output=True,
@@ -1786,20 +1900,30 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         doctrine_get,
         name="cmo_doctrine_get",
         title="Get CMO doctrine",
-        description="Get the projected doctrine and EMCON state for one side, unit, or mission.",
+        description=(
+            "Get projected doctrine and EMCON. scope=side requires side_guid only; scope=unit "
+            "requires unit_guid, allows side_guid, and forbids mission_guid; scope=mission "
+            "requires side_guid and mission_guid and forbids unit_guid. "
+            "Example: {scope:'unit', unit_guid:'UNIT-GUID', actual:true}."
+        ),
         annotations=_read_only_annotations(),
         structured_output=True,
     )
 
     async def doctrine_wra_get(
         scope: Literal["side", "unit", "mission"],
-        side_guid: Annotated[str, Field(min_length=1)],
+        side_guid: Annotated[str | None, Field(min_length=1)] = None,
         unit_guid: Annotated[str | None, Field(min_length=1)] = None,
         mission_guid: Annotated[str | None, Field(min_length=1)] = None,
         weapon_dbid: Annotated[int | None, Field(ge=1)] = None,
         contact_guid: Annotated[str | None, Field(min_length=1)] = None,
         target_type: WraTargetTypeValue | None = None,
-        full_wra: bool = False,
+        full_wra: Annotated[
+            bool,
+            Field(
+                description="Return full settings for the selected target; a contact_guid OR target_type is still required."
+            ),
+        ] = False,
     ) -> DoctrineWraResult:
         return await _invoke(
             application,
@@ -1823,7 +1947,11 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         title="Get CMO weapon release authority",
         description=(
             "Return weapon release authority for one side, mission, or unit and one contact or "
-            "target type, optionally filtering by weapon database ID."
+            "target type, optionally filtering by weapon database ID. Exactly one of contact_guid "
+            "or target_type is required even with full_wra=true; full_wra does not mean all targets. "
+            "scope=side requires side_guid only; scope=unit requires unit_guid and allows side_guid; "
+            "scope=mission requires side_guid and mission_guid. Do not mix unit_guid and mission_guid. "
+            "Example: {scope:'unit', unit_guid:'UNIT-GUID', contact_guid:'CONTACT-GUID', full_wra:true}."
         ),
         annotations=_read_only_annotations(),
         structured_output=True,
@@ -2329,7 +2457,11 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         title="Update CMO doctrine",
         description=_queued_mutation_description(
             "Update selected weapon-control, engagement, fuel, withdrawal, air-combat, sonar, "
-            "or submarine doctrine fields for one side, unit, or mission."
+            "or submarine doctrine fields for one side, unit, or mission. scope=side requires "
+            "side_guid only; scope=unit requires unit_guid, allows side_guid, and forbids "
+            "mission_guid; scope=mission requires side_guid and mission_guid and forbids "
+            "unit_guid. Provide at least one doctrine update field. "
+            "Example: {scope:'unit', unit_guid:'UNIT-GUID', weapon_control_air:'Hold'}."
         ),
         annotations=_mutation_annotations(),
         structured_output=True,
@@ -2337,12 +2469,12 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
 
     async def doctrine_wra_set(
         scope: Literal["side", "unit", "mission"],
-        side_guid: Annotated[str, Field(min_length=1)],
         weapon_dbid: Annotated[int, Field(ge=1)],
         weapons_per_salvo: WraSalvoSettingValue,
         shooters_per_salvo: WraSalvoSettingValue,
         firing_range: WraFiringRangeSettingValue,
         self_defence_range: WraSelfDefenceRangeSettingValue,
+        side_guid: Annotated[str | None, Field(min_length=1)] = None,
         unit_guid: Annotated[str | None, Field(min_length=1)] = None,
         mission_guid: Annotated[str | None, Field(min_length=1)] = None,
         contact_guid: Annotated[str | None, Field(min_length=1)] = None,
@@ -2373,7 +2505,9 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         title="Set CMO weapon release authority",
         description=_queued_mutation_description(
             "Set salvo size, shooter count, firing range, and self-defence range for one weapon "
-            "and one contact or target type at side, mission, or unit scope."
+            "and exactly one of contact_guid or target_type. scope=side requires side_guid only; "
+            "scope=unit requires unit_guid and allows side_guid; scope=mission requires side_guid "
+            "and mission_guid. Do not mix unit_guid and mission_guid."
         ),
         annotations=_mutation_annotations(),
         structured_output=True,

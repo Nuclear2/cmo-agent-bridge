@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from uuid import UUID
 
 import pytest
+import jsonschema  # pyright: ignore[reportMissingTypeStubs]
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
-from pydantic import ConfigDict, JsonValue, TypeAdapter
+from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from cmo_agent_bridge.application.models import InvocationOutcome
 from cmo_agent_bridge.application.queue_models import (
@@ -30,8 +31,15 @@ from cmo_agent_bridge.mcp_runtime import (
     McpTimeState,
 )
 from cmo_agent_bridge.mcp_server import create_mcp_server
+from cmo_agent_bridge.scenario_end_report import ScenarioEndReportResult
 from cmo_agent_bridge.message_log import MessageLogReadResult, MessageLogStatusResult
-from cmo_agent_bridge.operations.models import ScenarioContextResult
+from cmo_agent_bridge.operations.models import (
+    DoctrineGetArgs,
+    DoctrineSetArgs,
+    DoctrineWraGetArgs,
+    DoctrineWraSetArgs,
+    ScenarioContextResult,
+)
 from cmo_agent_bridge.state.models import HostRequestState
 from cmo_agent_bridge.ui_time import SimulationRunState
 
@@ -58,6 +66,9 @@ class _FakeApplication:
         self.worker_start_count = 0
         self.worker_stop_count = 0
         self.message_log_reads: list[dict[str, object]] = []
+        self.queue_list_calls: list[
+            tuple[int | None, frozenset[QueuedOperationState] | None, int | None]
+        ] = []
         self.time_state = McpTimeState(
             state=SimulationRunState.PAUSED,
             rate_code=3,
@@ -117,9 +128,25 @@ class _FakeApplication:
         del timeout_seconds
         return QueueWaitResult(operation=await self.queue_get(request_id), timed_out=True)
 
-    async def queue_list(self, limit: int | None = None) -> QueuedOperationList:
-        items = tuple(self._submitted.values())
-        return QueuedOperationList(items=items if limit is None else items[:limit])
+    async def queue_list(
+        self,
+        limit: int | None = 50,
+        *,
+        states: frozenset[QueuedOperationState] | None = None,
+        cursor: int | None = None,
+    ) -> QueuedOperationList:
+        self.queue_list_calls.append((limit, states, cursor))
+        items = tuple(
+            item
+            for item in reversed(self._submitted.values())
+            if (states is None or item.state in states)
+            and (cursor is None or item.sequence < cursor)
+        )
+        page = items if limit is None else items[:limit]
+        return QueuedOperationList(
+            items=page,
+            next_cursor=page[-1].sequence if limit is not None and len(items) > limit else None,
+        )
 
     async def queue_cancel(self, request_id: UUID) -> CancelQueuedOperationResult:
         status = self._submitted[request_id]
@@ -185,6 +212,9 @@ class _FakeApplication:
 
     async def scenario_context_get(self) -> ScenarioContextResult:
         return ScenarioContextResult.model_validate(_scenario_context_result())
+
+    async def scenario_end_report_get(self) -> ScenarioEndReportResult:
+        return ScenarioEndReportResult(status="unavailable", unavailable_reason="no_end_capture")
 
     async def message_log_status(self) -> MessageLogStatusResult:
         return MessageLogStatusResult(
@@ -1131,6 +1161,7 @@ async def test_server_exposes_local_tools_with_operation_annotations() -> None:
         "cmo_queue_status",
         "cmo_scenario_get",
         "cmo_scenario_context_get",
+        "cmo_scenario_end_report_get",
         "cmo_scenario_time_compression_set",
         "cmo_side_list",
         "cmo_side_losses_get",
@@ -1973,6 +2004,106 @@ async def test_mutations_submit_and_request_tools_observe_without_cancelling() -
     ]
     assert application.calls == [_Call("unit.launch", {"unit_guid": "UNIT-1"}, None)]
     assert application.submissions == application.calls
+
+
+@pytest.mark.asyncio
+async def test_request_list_defaults_filters_and_sequence_cursor_are_public() -> None:
+    application = _FakeApplication({})
+    server = create_mcp_server(application)
+    tools = {tool.name: tool for tool in await server.list_tools()}
+    schema = tools["cmo_request_list"].inputSchema
+    assert schema["properties"]["limit"]["default"] == 50
+    assert "states" in schema["properties"] and "cursor" in schema["properties"]
+    output_schema = tools["cmo_request_list"].outputSchema
+    assert output_schema is not None
+    assert "next_cursor" in output_schema["properties"]
+    await server.call_tool("cmo_request_list", {})
+    await server.call_tool(
+        "cmo_request_list", {"limit": None, "states": ["queued", "active"], "cursor": 30}
+    )
+    await server.call_tool("cmo_request_list", {"states": []})
+    assert application.queue_list_calls == [
+        (50, None, None),
+        (None, frozenset({QueuedOperationState.QUEUED, QueuedOperationState.ACTIVE}), 30),
+        (50, frozenset(), None),
+    ]
+    for invalid in ({"limit": 0}, {"cursor": True}, {"cursor": 0}, {"states": ["pending"]}):
+        with pytest.raises(ToolError):
+            await server.call_tool("cmo_request_list", invalid)
+    assert len(application.queue_list_calls) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name",
+    [
+        "cmo_doctrine_get",
+        "cmo_doctrine_set",
+        "cmo_doctrine_wra_get",
+        "cmo_doctrine_wra_set",
+    ],
+)
+async def test_advertised_doctrine_selector_schema_matches_runtime_models(name: str) -> None:
+    server = create_mcp_server(_FakeApplication({}))
+    tools = {tool.name: tool for tool in await server.list_tools()}
+    schema = tools[name].inputSchema
+    validator = cast(Any, jsonschema).Draft202012Validator(schema)
+    validator.check_schema(schema)
+    models = {
+        "cmo_doctrine_get": DoctrineGetArgs,
+        "cmo_doctrine_set": DoctrineSetArgs,
+        "cmo_doctrine_wra_get": DoctrineWraGetArgs,
+        "cmo_doctrine_wra_set": DoctrineWraSetArgs,
+    }
+    base: dict[str, object] = {}
+    if "wra" in name:
+        base["target_type"] = "Aircraft"
+        if name.endswith("get"):
+            base["full_wra"] = True
+        else:
+            base.update(
+                {
+                    "weapon_dbid": 301,
+                    "weapons_per_salvo": "max",
+                    "shooters_per_salvo": "max",
+                    "firing_range": "max",
+                    "self_defence_range": "max",
+                }
+            )
+    elif name.endswith("set"):
+        base["weapon_control_air"] = "Hold"
+    cases: list[tuple[dict[str, object], bool]] = [
+        ({"scope": "side", "side_guid": "SIDE-1"}, True),
+        ({"scope": "unit", "unit_guid": "UNIT-1"}, True),
+        ({"scope": "unit", "unit_guid": "UNIT-1", "side_guid": None}, True),
+        ({"scope": "unit", "unit_guid": "UNIT-1", "side_guid": "SIDE-1"}, True),
+        ({"scope": "mission", "side_guid": "SIDE-1", "mission_guid": "M-1"}, True),
+        ({"scope": "side"}, False),
+        ({"scope": "unit", "side_guid": "SIDE-1"}, False),
+        ({"scope": "unit", "unit_guid": "U-1", "mission_guid": "M-1"}, False),
+        ({"scope": "side", "side_guid": "SIDE-1", "unit_guid": "U-1"}, False),
+        ({"scope": "mission", "mission_guid": "M-1"}, False),
+        ({"scope": "unit", "unit_guid": ""}, False),
+    ]
+    if "wra" in name:
+        for full_wra in (False, True):
+            # The get flag never relaxes target selection; set has no such flag.
+            extra = {"full_wra": full_wra} if name.endswith("get") else {}
+            for targets, valid in (
+                ({"target_type": None}, False),
+                ({"contact_guid": "C-1"}, False),
+                ({"target_type": None, "contact_guid": "C-1"}, True),
+                ({"target_type": 2001}, True),
+            ):
+                cases.append(({"scope": "unit", "unit_guid": "U-1", **extra, **targets}, valid))
+    for selector, expected in cases:
+        arguments = {**base, **selector}
+        assert validator.is_valid(arguments) is expected, arguments
+        if expected:
+            models[name].model_validate(arguments)
+        else:
+            with pytest.raises(ValidationError):
+                models[name].model_validate(arguments)
 
     tools_by_name = {tool.name: tool for tool in await server.list_tools()}
     wait_description = tools_by_name["cmo_request_wait"].description

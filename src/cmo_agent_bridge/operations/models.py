@@ -895,11 +895,7 @@ class DoctrineSelector(StrictModel):
             "side": (
                 self.side_guid is not None and self.unit_guid is None and self.mission_guid is None
             ),
-            "unit": (
-                self.side_guid is not None
-                and self.unit_guid is not None
-                and self.mission_guid is None
-            ),
+            "unit": (self.unit_guid is not None and self.mission_guid is None),
             "mission": (
                 self.side_guid is not None
                 and self.unit_guid is None
@@ -907,7 +903,11 @@ class DoctrineSelector(StrictModel):
             ),
         }
         if not required[self.scope]:
-            raise ValueError("doctrine selector fields do not match scope")
+            raise ValueError(
+                "doctrine selector fields do not match scope: side requires side_guid only; "
+                "unit requires unit_guid (side_guid optional) and forbids mission_guid; "
+                "mission requires side_guid and mission_guid and forbids unit_guid"
+            )
         return self
 
 
@@ -1807,7 +1807,9 @@ class DoctrineWraSelector(DoctrineSelector):
     @model_validator(mode="after")
     def validate_target_selector(self) -> Self:
         if (self.contact_guid is None) == (self.target_type is None):
-            raise ValueError("exactly one of contact_guid or target_type is required")
+            raise ValueError(
+                "exactly one of contact_guid or target_type is required, including when full_wra=true"
+            )
         return self
 
 

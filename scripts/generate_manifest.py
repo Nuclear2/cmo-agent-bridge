@@ -292,7 +292,8 @@ ADDITIONAL_VALID_INVOCATIONS: dict[str, list[tuple[str, dict[str, object], dict[
 
 ADDITIONAL_VALID_ARGUMENTS: dict[str, list[dict[str, object]]] = {
     "doctrine.get": [
-        {"scope": "mission", "side_guid": "SIDE-1", "mission_guid": "M-1", "actual": True}
+        {"scope": "mission", "side_guid": "SIDE-1", "mission_guid": "M-1", "actual": True},
+        {"scope": "unit", "unit_guid": "UNIT-1"},
     ],
     "mission.create": [
         {
@@ -555,6 +556,7 @@ ADDITIONAL_VALID_ARGUMENTS: dict[str, list[dict[str, object]]] = {
             "maintain_standoff": "inherit",
             "use_sams_in_anti_surface_mode": "inherit",
         },
+        {"scope": "unit", "unit_guid": "UNIT-1", "weapon_control_air": "inherit"},
     ],
     "emcon.set": [{"scope": "unit", "target_guid": "UNIT-1", "inherit": True}],
     "unit.sensor.set": [
@@ -618,7 +620,13 @@ ADDITIONAL_VALID_ARGUMENTS: dict[str, list[dict[str, object]]] = {
             "contact_guid": "CONTACT-1",
             "weapon_dbid": 2001,
             "full_wra": True,
-        }
+        },
+        {
+            "scope": "unit",
+            "unit_guid": "UNIT-1",
+            "target_type": "Air_Contact_Unknown_Type",
+            "full_wra": True,
+        },
     ],
     "doctrine.wra.set": [
         {
@@ -631,7 +639,17 @@ ADDITIONAL_VALID_ARGUMENTS: dict[str, list[dict[str, object]]] = {
             "shooters_per_salvo": "inherit",
             "firing_range": 75,
             "self_defence_range": "system",
-        }
+        },
+        {
+            "scope": "unit",
+            "unit_guid": "UNIT-1",
+            "target_type": "Air_Contact_Unknown_Type",
+            "weapon_dbid": 2001,
+            "weapons_per_salvo": "max",
+            "shooters_per_salvo": "inherit",
+            "firing_range": 75,
+            "self_defence_range": "system",
+        },
     ],
     "special_action.list": [{"side_guid": "SIDE-1"}, {"side_name": "Blue"}],
     "lua.call": [
@@ -709,7 +727,7 @@ ADDITIONAL_VALID_ARGUMENTS: dict[str, list[dict[str, object]]] = {
                 "mode": "add",
                 "component_id_or_name": "Every five minutes",
                 "component_type": "RegularTime",
-                "parameters_json": '{"Interval":300}',
+                "parameters_json": '{"Interval":5}',
             },
         },
         {
@@ -804,7 +822,12 @@ INVALID_INVOCATIONS: dict[str, list[tuple[str | None, dict[str, object]]]] = {
     "contact.list": [("exactly_one_side_selector", {})],
     "mission.list": [("exactly_one_side_selector", {})],
     "mission.get": [("mission_get_selector_form", {"side_guid": "SIDE-1"})],
-    "doctrine.get": [("doctrine_scope_fields", {"scope": "unit", "unit_guid": "UNIT-1"})],
+    "doctrine.get": [
+        (
+            "doctrine_scope_fields",
+            {"scope": "unit", "unit_guid": "UNIT-1", "mission_guid": "MISSION-1"},
+        )
+    ],
     "reference_point.update": [
         (
             "at_least_one_update",
@@ -1071,7 +1094,11 @@ INVALID_INVOCATIONS: dict[str, list[tuple[str | None, dict[str, object]]]] = {
                 "contact_guid": "CONTACT-1",
                 "target_type": "Air_Contact_Unknown_Type",
             },
-        )
+        ),
+        (
+            "doctrine_wra_target_selector",
+            {"scope": "unit", "unit_guid": "UNIT-1", "full_wra": True},
+        ),
     ],
     "doctrine.wra.set": [
         (

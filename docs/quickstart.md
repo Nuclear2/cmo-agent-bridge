@@ -3,12 +3,12 @@
 本页用于把已经安装好的 bridge 跑通。完整安装和跨框架配置见
 [installation.md](installation.md)。
 
-`v0.7.3` 是 Preview / GitHub Pre-release。请在想定副本上完成首次验证。
+`v0.8.0` 是 Preview / GitHub Pre-release。请在想定副本上完成首次验证。
 
 ## 1. 安装固定版本
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.7.3/cmo_agent_bridge-0.7.3-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.8.0/cmo_agent_bridge-0.8.0-py3-none-any.whl"
 uv tool install --python 3.12 $wheel
 uv tool update-shell
 ```
@@ -26,9 +26,12 @@ cmo-bridge prepare `
   --game-root "D:\Program Files (x86)\Steam\steamapps\common\Command - Modern Operations"
 ```
 
-## 3. 在想定中挂载事件
+## 3. 在编辑器中挂载两个事件
 
-在想定编辑器里创建一个启用、可重复的 event：
+首次接入、两个事件都没有时，由玩家在推演开始前于编辑器分别挂载以下两个 event，
+都设为已启用、概率 100%、无条件。已有命令轮询时，也可让 Agent 连接后补挂第二个。
+
+第一个是可重复的命令轮询 event：
 
 - trigger：**Regular Time**，间隔 1 秒；
 - action：**Lua Script**，内容为：
@@ -37,8 +40,20 @@ cmo-bridge prepare `
 return ScenEdit_RunScript('CMOAgentBridge/inbox/request.lua')
 ```
 
-把 trigger 和 action 关联到 event，然后保存想定。普通玩家模式不能创建该 event，因此普通推演
-要使用已经由作者预置事件的想定。
+第二个是**不可重复**的结束记录 event：
+
+- trigger：**Scenario Ends / ScenEnded**；
+- 独立 action：**Lua Script**，内容为：
+
+```lua
+return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
+```
+
+把每组 trigger/action 分别关联到自己的 event。需要保留配置时，由玩家另存想定副本。
+`prepare` 只部署脚本，不创建事件。连接成功后，Agent 会在已有的首次态势读取窗口内检查、补挂
+终局事件；玩家确认两个事件已挂好时跳过检查。这个过程需要时间流动，不另增反复释放时间的
+检查步骤，也不自动保存。只读任务不补挂；连接失败仍走原有诊断和恢复流程。
+不要合并两个 event，也不要手动运行结束记录 action。详见[安装文档](installation.md)。
 
 暂停时 Regular Time 不触发；普通写操作可以先进入本地持久队列。使用 MCP 时，Agent 会先读取
 主机侧时间状态：想定正在运行就直接握手，不改变当前倍率；想定已经暂停则用 handshake pulse 以
@@ -109,7 +124,8 @@ CLI 只用于安装、诊断和人工测试；Agent 正常工作应调用 `cmo_*
 `completed` 后再提交。CMO 暂停时 mutation 会持续保留；恢复时间后自动执行。读取和 status 仍是
 同步 CMO 调用；handshake pulse 只负责连接状态检查。暂停期间若还要刷新其他态势，先用
 `cmo_time_set(state="running", rate_code=0)` 以 1x 运行，完成读取后再暂停。需要让已排队操作在暂停
-规划窗口内生效时，先用 `cmo_request_list` 列出队列，再把所有 `queued`/`active` 的 `request_id`
+规划窗口内生效时，先用 `cmo_request_list(states=["queued", "active"], limit=null)` 取全量未完成请求，
+或以相同筛选翻完所有页，再把全部 `queued`/`active` 的 `request_id`
 传给 `cmo_simulation_pulse`。它会以 1x 放行，等待这些请求进入终态，然后尝试重新暂停并恢复原倍率；
 遗漏任何非终态请求时，pulse 会在释放时间前拒绝执行。调用前还要确认
 `cmo_queue_status.barrier_active=false`。已有未决隔离时 pulse 不释放时间；运行中出现未决隔离时
@@ -132,6 +148,20 @@ CLI 只用于安装、诊断和人工测试；Agent 正常工作应调用 `cmo_*
 生效并尝试复停；必须以返回的复停核验字段判断最终 UI 状态。
 该 pulse 会短暂推进想定，不是零时间单步。不要因为 MCP 技术上可以读取全知信息，就把敌方真实
 单位状态用于 `LIVE_PLAYER` 决策。
+
+运行中只改倍率时，优先使用 `cmo_scenario_time_compression_set(code=...)`，等其队列请求
+`completed` 后再依赖新倍率；暂停和恢复仍使用主机时间工具，Lua 不能释放暂停。
+
+## 8. 读取结束记录
+
+自然到时或事件结束后调用 `cmo_scenario_end_report_get()`，不要为读报告恢复时间。它读取匹配
+最后成功握手场次的独立结束快照，不实时检查当前加载想定；缺失时明确返回 unavailable。结束后不要
+为读报告再次握手；换想定则按正常接入流程重新绑定。其
+`finality=scenario_end_event_snapshot` 不保证其他结束动作的加分/损失变更已经完成，因此精确
+最终评价需要与 Player Evaluation 核对。预结束读取和 paused 状态均不能当成最终报告或结束证明。
+
+如果画面停在 **Scenario End** 通知且报告暂不可用，请玩家先点 **OK**，再读取报告。Build 1868
+实测在此确认之后才运行结束事件；不要为此释放时间、重新握手或循环重试。
 
 ## 一个安全的首次任务
 

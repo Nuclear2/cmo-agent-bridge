@@ -37,7 +37,8 @@ Never infer `CURRENT` from an official Lua function. Never call a proposed tool 
   observing side. A mission lookup requires one side selector and exactly one mission GUID or
   name.
 - Contact GUIDs belong to the observing side and are not interchangeable with actual unit GUIDs.
-- Follow `next_cursor` until null when a complete list matters. Reuse the same `page_size`. For
+- Follow `next_cursor` until null when a complete list matters. Reuse the same filters and the
+  tool's supported `page_size` or `limit`. For
   broad friendly-force assessment, default to `cmo_unit_catalog`, filtered
   `cmo_unit_overview`, then narrow exact or registered batch reads. Do not default to legacy full
   `cmo_unit_list`; if it is explicitly needed, a short page or `items=[]` is non-terminal whenever
@@ -67,9 +68,16 @@ session binding has been established.
 |---|---|---|
 | `cmo_request_get` | request UUID | Read `queued`, `active`, `completed`, `rejected`, `quarantined`, or `cancelled` state plus terminal result/error; quarantined rows include current resolution metadata |
 | `cmo_request_wait` | request UUID, non-negative timeout seconds | Wait locally for a terminal state; `timed_out=true` never cancels the request |
-| `cmo_request_list` | optional positive limit | List durable requests in FIFO submission order |
+| `cmo_request_list` | `limit=50`, optional `states`, sequence `cursor` | Newest-first pages; reuse `next_cursor` and the same filter for older pages, or explicitly use `limit=null` for all matches |
 | `cmo_request_cancel` | request UUID | Cancel only a request still in `queued`; an `active` or terminal request remains unchanged |
 | `cmo_queue_status` | none | Return historical counts plus `unresolved_quarantined`, `resolved_quarantined`, the current global `barrier_active` flag, and `active_barriers` with operation/class, Host state, queue state, source, and sequence evidence |
+
+For a pulse's complete pending set, use
+`cmo_request_list(states=["queued", "active"], limit=null)`, or page the same `states` filter until
+`next_cursor=null`. `states=null` includes all states; `states=[]` matches none. The default latest
+50 are a history view, not proof that older pending requests do not exist. States may change between
+pages; pulse independently rechecks completeness before releasing time. Inspect a retained batch's
+UUIDs directly instead of repeatedly printing full historical results.
 
 A queue row remains `state="quarantined"` as durable audit history after Host resolution. Read its
 `quarantine_resolution`: `state` is `unresolved` or `resolved`, `disposition` is `applied`,
@@ -108,9 +116,11 @@ mismatches produce rejection or quarantine instead of cross-scenario execution.
 
 Lua-backed reads, `cmo_bridge_status`, and destructive delete preview/confirm use synchronous
 contracts rather than this queue. They require the polling event and advancing scenario time.
-Before each such batch, use a fresh host UI observation; verified pause produces
-`SCENARIO_NOT_ADVANCING` before request publication or retry. `cmo_bridge_prepare`, host UI time,
-native message-log, and local queue tools are host-side and remain callable while paused.
+Establish a running window before live reads, and recheck after interruption, uncertainty, or
+failure; do not add an explicit UI probe before each small batch within one successful window.
+The runtime pause preflight still applies: verified pause produces `SCENARIO_NOT_ADVANCING` before
+request publication or retry. `cmo_bridge_prepare`, host UI time, native message-log, end-report,
+and local queue tools are host-side and remain callable while paused.
 
 ## Current read and control tools
 
@@ -127,6 +137,7 @@ All tools in this section are `CURRENT`. Their information use still depends on 
 | `cmo_message_log_read` | exact side name; optional cursor; `start=now|recent`; page size; unscoped/raw flags | Read exact-side-prefixed messages plus all player-visible unprefixed records by default, including terminal, jammer, decoy, and system messages, while running or paused; unprefixed records remain unattributed; establish a forward cursor with `start=now` and use `has_more` for forward paging; `recent` returns one latest-N recovery tail |
 | `cmo_scenario_get` | none | Read scenario name, file, database, times, duration, current player-side GUID, CMO's reported compression value, and projected score state; coarse values are labels, not guaranteed effective multipliers |
 | `cmo_scenario_context_get` | none | Read the saved scenario description, only the live current player's side briefing, plain-text projections, and that side's five victory-score thresholds; reports unsaved/missing/incompatible sources instead of exposing another side |
+| `cmo_scenario_end_report_get` | none | Host-only read of the independently captured `ScenEnded` report matched to the established session; no Lua polling or time release; absent/mismatched evidence is unavailable, not a synthetic final report |
 | `cmo_scenario_time_compression_set` | code `0..5` | Queued Lua mutation: set `0=1x`, `1=2x`, `2=5x`, `3=15x`, `4=CPU-driven coarse one-second slices`, or `5=CPU-driven coarse five-second slices`; codes 4/5 may show legacy 30x/150x labels but are not fixed clocks; it cannot execute while polling is frozen and is not a way to release a paused scenario |
 | `cmo_side_list` | paging | Resolve sides and counts; opponent counts are not live-player intelligence |
 | `cmo_side_losses_get` | exactly one side GUID or name | Read CMO's player-visible cumulative battle-loss and weapon-expenditure report for that side as normalized type/DBID/name/count entries; custom losses are flagged, and no event or kill attribution is implied |
@@ -181,6 +192,31 @@ post-action review. Do not sum custom casualties together with platform counts i
 wrapper supplies no event time, victim GUID, cause, attacker, or weapon, so it cannot prove which
 side or unit caused a loss.
 
+After CMO ends, prefer `cmo_scenario_end_report_get` over poll-dependent loss/score calls. It returns
+`status=available|partial|unavailable`, `requires_lua_poll=false`, and
+`binding_basis=last_successful_handshake`. `live_scenario_identity_verified=false` is intentional:
+the getter selects that activation, not the newest file or a freshly verified loaded scenario.
+Do not establish a new handshake after ending just to read this report. After a deliberate scenario
+reload/change, establish the intended new binding through the normal readiness procedure first.
+
+An available or partial result includes `snapshot` with `source=ScenEnded`,
+`lifecycle=ended`, `finality=scenario_end_event_snapshot`, and a narrow `scenario` projection:
+`guid`, `title`, `file_name`, `player_side_guid`, `current_time`, and `current_time_seconds`.
+Missing time values remain null, not zero; this is not the full `cmo_scenario_get` result.
+`sides` contains `losses_available`, `losses`, `expenditures`, nullable `score`, and `errors`.
+Check both snapshot-level and per-side errors; empty arrays with `losses_available=false` are not
+zero losses. `termination_reason` and `scoring_thresholds` are currently null. Preserve
+`captured_at_utc` when supplied (otherwise null); host `file_modified_at_ms` and `read_at_ms` are
+different timestamps, not the simulated end time. `path` identifies the selected local artifact.
+
+The snapshot was taken by the bridge's one-shot `ScenEnded` action; it does not prove that other
+end-event actions have completed. Preserve missing-data warnings and unknown termination reason.
+An unavailable record does not establish either ended or still-running state. Do not relabel a
+pre-end reading as final, infer zero from unavailable evidence, or resume CMO to retrieve it.
+See [setup.md](setup.md#ensure-the-end-capture-event) for conditional end-hook setup after a
+successful connection. Prepare deploys its script but does not attach it to a scenario. An
+ended-scenario report task does not authorize mounting a missing hook or resuming time to do so.
+
 The native message-log tools require an already established persisted scenario session, but not an
 active Lua poll for each read. `cmo_message_log_read` filters side prefixes case-insensitively using
 the exact caller-supplied side name and, by default, also returns all CMO player-visible unprefixed
@@ -212,8 +248,13 @@ For both host UI and queued time control, treat `rate_code=4` and `rate_code=5` 
 slice modes. Never derive a safe wall-clock wait from the legacy 30x/150x labels; observe scenario
 time and checkpoint before the next consequential decision horizon.
 
+For a running scenario's rate-only change, prefer queued `cmo_scenario_time_compression_set` and
+verify its completed result. It does not overtake earlier FIFO requests. Use host `cmo_time_set`
+for pause/resume or a justified immediate UI transition; Lua cannot release a paused scenario.
+
 `cmo_simulation_pulse` accepts only a verified paused start. Before release, call
-`cmo_request_list` and include every current non-terminal `queued` or `active` UUID in `request_ids`.
+`cmo_request_list` with non-terminal filtering, follow every page, and include every current
+`queued` or `active` UUID in `request_ids`. The default recent-history page alone is insufficient.
 The default empty list is valid only when no non-terminal durable work exists. An incomplete set is
 rejected before time advances because the FIFO worker would also service omitted work.
 `handshake=true` performs the initial bridge handshake, with `accept_lineage_id` only when the caller
@@ -259,6 +300,23 @@ booleans accept only JSON `true`/`false`; numeric fields reject booleans, numeri
 | Side awareness | `Blind/-1`, `Normal/0`, `AutoSideID/1`, `AutoSideAndUnitID/2`, `Omniscient/3` |
 | Side proficiency | `Novice/0`, `Cadet/1`, `Regular/2`, `Veteran/3`, `Ace/4` |
 
+The four doctrine/WRA get/set tools share these scope selectors; omit inapplicable keys rather
+than filling them with null or a guessed side:
+
+| Scope | Required selectors | Optional selectors | Inapplicable selectors |
+|---|---|---|---|
+| `side` | `side_guid` | none | `unit_guid`, `mission_guid` |
+| `unit` | `unit_guid` | `side_guid` | `mission_guid` |
+| `mission` | `side_guid`, `mission_guid` | none | `unit_guid` |
+
+For example, `cmo_doctrine_get(scope="unit", unit_guid=<resolved GUID>, actual=true)` does not
+require a redundant side lookup. A doctrine set additionally needs at least one changed setting.
+Both WRA tools require exactly one of `contact_guid` or `target_type`, including when
+`cmo_doctrine_wra_get(full_wra=true)` is used: that flag requests all settings for the selected
+target, not all target categories. A minimal unit WRA read therefore supplies `scope="unit"`,
+`unit_guid`, and one target selector. WRA set additionally requires `weapon_dbid`,
+`weapons_per_salvo`, `shooters_per_salvo`, `firing_range`, and `self_defence_range`.
+
 WRA `target_type` remains data-driven because the table evolves with CMO builds and databases.
 Prefer `contact_guid`; when a type-wide rule is required, reuse an exact target type returned by
 `cmo_doctrine_wra_get` rather than composing one. Mission altitude/depth expressions,
@@ -273,7 +331,7 @@ reuse a current readback value or an explicit user value.
 
 | Tool | Primary inputs | Use and important semantics |
 |---|---|---|
-| `cmo_bridge_prepare` | optional game root; explicit saved-root replacement flag | Deploy the release-bound Lua runtime and hot-activate ordinary tools in the same MCP session; refuses queued/active work or a pending journal and does not mount the CMO scenario event |
+| `cmo_bridge_prepare` | optional game root; explicit saved-root replacement flag | Deploy the release-bound Lua runtime and end-capture script, then hot-activate ordinary tools in the same MCP session; refuses queued/active work or a pending journal and does not mount either CMO scenario event |
 
 ### Player-valid and author-valid
 
@@ -344,7 +402,20 @@ Every tool in this subsection is also a durable queued mutation.
 ## Current scenario-authoring tools
 
 All tools in this section are `CURRENT / AUTHOR`. Use them only after an explicit switch to
-`SCENARIO_AUTHOR` or `UMPIRE`; their availability never authorizes omniscient live-player use.
+`SCENARIO_AUTHOR` or `UMPIRE`, except for the fixed release-owned
+[end-capture setup](setup.md#ensure-the-end-capture-event). That narrow infrastructure exception
+permits inspecting and mounting only the release's `ScenEnded` report hook in `LIVE_PLAYER`,
+without a mode switch. It permits no gameplay or scoring changes, arbitrary Lua, enemy
+ground-truth use, or automatic save/overwrite. Read-only, explicitly no-change, and ended-scenario
+report tasks do not authorize installation.
+
+Keep the existing diagnose/prepare/handshake/pause/recovery procedure unchanged. After a successful
+connection, perform an unconfirmed hook's check and any permitted installation in the existing
+first situation-read/running window, without repeated extra time releases. The player's
+confirmation that both events are already mounted can skip that check. For a confirmed blank
+scenario missing both events, use the one-time player mounting procedure in
+[setup.md](setup.md#mount-the-two-bridge-events-in-cmo); connection failure is not proof of a blank
+scenario. Tool availability never authorizes omniscient live-player use.
 
 `cmo_scenario_weather_get`, `cmo_event_list`, and `cmo_event_get` are synchronous reads. The
 ordinary setters, creates, updates, links, score mutation, and Special Action definitions are
@@ -423,13 +494,16 @@ numeric class. Numeric identifiers accept a non-negative integer or decimal-digi
 Keep the following values open because the official API does not publish a complete static
 enumeration: date/time text (`EarliestTime`, `LatestTime`, `Time`, `ETOA`, `LTOA`), the string
 form of `RegularTime.Interval`, database subtype/class identifiers, `TargetCondition`, object
-selectors, script/message text, and reference-point identifiers. A numeric interval must be at
-least one second. `TD` is either non-negative seconds or `days:hours:minutes:seconds`. Openness is
+selectors, script/message text, and reference-point identifiers. `RegularTime.Interval` is a
+non-negative preset code, not a duration in seconds: `0` means 1 second, `1` means 5 seconds,
+`2` means 15 seconds, and `5` means 5 minutes. String inputs are passed through unchanged.
+`TD` is either non-negative seconds or `days:hours:minutes:seconds`. Openness is
 not permission to guess: copy selectors and dynamic values from current scenario reads or the
 user's authoring specification.
 
 The typed envelope does not make Lua source safe. A Lua-bearing event or special action, combined
-with activation or execution, is equivalent to local code execution in the CMO process. Use it
+with activation or execution, is equivalent to local code execution in the CMO process. Apart
+from the fixed release-owned [end-capture setup](setup.md#ensure-the-end-capture-event), use it
 only in `SCENARIO_AUTHOR` or `UMPIRE`: save a scenario copy, review every source line, create
 inactive and non-repeatable by default, read back exact source and links, and execute only after
 the trusted author scope approves it.
@@ -449,8 +523,8 @@ Some current tools are valid in both modes but contain author-only shortcuts:
 | `cmo_scenario_time_compression_set` | Normal simulation control | May be used for test acceleration but never as deterministic single-step |
 | `cmo_time_get_state`, `cmo_time_set`, `cmo_simulation_pulse` | Normal host UI time control under the decision-window policy | May also be used for authoring/test control; a pulse remains a bounded 1x run, not a zero-time or deterministic single step |
 | Relative RPs, task pools/packages, flight plans/TOT, mission AAR | Friendly-side operational use is permitted | May also be used to construct or instrument the scenario |
-| The 19 tools in [Current scenario-authoring tools](#current-scenario-authoring-tools) | Forbidden | Permitted only within the explicit author/umpire scope |
-| Lua-bearing event components and special-action definitions | Forbidden; only execute an existing legitimate player-facing special action | Trusted code authoring only after line-by-line review, inactive creation, exact readback, saved-copy testing, and explicit activation |
+| The 19 tools in [Current scenario-authoring tools](#current-scenario-authoring-tools) | Forbidden except the fixed release-owned [end-capture setup](setup.md#ensure-the-end-capture-event) | Permitted only within the explicit author/umpire scope |
+| Lua-bearing event components and special-action definitions | No authoring except the fixed release-owned [end-capture setup](setup.md#ensure-the-end-capture-event); may execute an existing legitimate player-facing special action | Trusted code authoring only after line-by-line review, inactive creation, exact readback, saved-copy testing, and explicit activation |
 
 ## Remaining bridge targets
 

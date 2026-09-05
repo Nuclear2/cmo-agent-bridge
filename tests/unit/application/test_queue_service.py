@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from types import SimpleNamespace
+from typing import Literal, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -17,7 +18,9 @@ from cmo_agent_bridge.application.queue_models import (
     canonical_queue_json,
 )
 from cmo_agent_bridge.application.queue_service import QueueService
+from cmo_agent_bridge.bootstrap import ApplicationRuntime
 from cmo_agent_bridge.errors import BridgeError, ErrorCode
+from cmo_agent_bridge.mcp_runtime import McpRuntimeManager
 from cmo_agent_bridge.operations.kinds import OperationClass
 from cmo_agent_bridge.operations.registry import OPERATION_REGISTRY
 from cmo_agent_bridge.protocol.canonical import canonical_body_bytes, request_sha256
@@ -388,18 +391,92 @@ def test_terminal_error_history_is_readable_and_excluded_from_nonterminal_list(
     history = service.list().items
 
     assert [item.state for item in history] == [
-        QueuedOperationState.REJECTED,
-        QueuedOperationState.QUARANTINED,
         QueuedOperationState.QUEUED,
+        QueuedOperationState.QUARANTINED,
+        QueuedOperationState.REJECTED,
     ]
-    assert history[0].error is not None
-    assert history[0].error.code is ErrorCode.INVALID_ARGUMENT
+    assert history[2].error is not None
+    assert history[2].error.code is ErrorCode.INVALID_ARGUMENT
     assert history[1].error is not None
     assert history[1].error.code is ErrorCode.INDETERMINATE_OUTCOME
     assert history[1].quarantine_resolution is not None
     assert history[1].quarantine_resolution.state == "unresolved"
     assert history[1].quarantine_resolution.barrier_active is False
     assert [item.request_id for item in service.list_nonterminal().items] == [queued.request_id]
+
+
+def test_public_queue_list_pages_newest_first_and_preserves_complete_pending_list(
+    tmp_path: Path,
+) -> None:
+    service = _service(tmp_path)
+    receipts = [
+        service.submit(operation="scenario.time_compression.set", arguments={"code": 3})
+        for _ in range(57)
+    ]
+    first = service.list()
+    assert [item.sequence for item in first.items] == list(range(57, 7, -1))
+    assert first.next_cursor == 8
+
+    # Inserting a newer request between pages must not shift the older page.
+    latest = service.submit(operation="scenario.time_compression.set", arguments={"code": 4})
+    second = service.list(cursor=first.next_cursor)
+    assert [item.sequence for item in second.items] == list(range(7, 0, -1))
+    assert second.next_cursor is None
+    assert {item.request_id for item in (*first.items, *second.items)} == {
+        item.request_id for item in receipts
+    }
+    complete = service.list(limit=None)
+    assert complete.items[0].request_id == latest.request_id
+    assert len(complete.items) == 58
+    assert complete.next_cursor is None
+    assert len(service.list_nonterminal().items) == 58
+    assert service.list_nonterminal().next_cursor is None
+    assert service.list(cursor=1).items == ()
+    runtime = cast(ApplicationRuntime, SimpleNamespace(queue_service=service))
+    with pytest.raises(BridgeError) as raised:
+        McpRuntimeManager._pulse_queue_preflight(  # pyright: ignore[reportPrivateUsage]
+            runtime, tuple(item.request_id for item in first.items)
+        )
+    assert raised.value.code is ErrorCode.STATE_CONFLICT
+    assert set(cast(list[str], raised.value.details["unselected_request_ids"])) == {
+        str(item.request_id) for item in (*receipts[:7], latest)
+    }
+    selected, barriers = McpRuntimeManager._pulse_queue_preflight(  # pyright: ignore[reportPrivateUsage]
+        runtime, tuple(item.request_id for item in complete.items)
+    )
+    assert len(selected) == 58 and not barriers
+
+
+def test_public_queue_list_filters_before_paging(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    receipts = [
+        service.submit(operation="scenario.time_compression.set", arguments={"code": 3})
+        for _ in range(6)
+    ]
+    for receipt in receipts[::2]:
+        assert service.cancel(request_id=receipt.request_id).cancelled
+    states = frozenset({QueuedOperationState.CANCELLED})
+    page = service.list(states=states, limit=2)
+    assert [item.sequence for item in page.items] == [5, 3]
+    assert page.next_cursor == 3
+    tail = service.list(states=states, limit=2, cursor=page.next_cursor)
+    assert [item.sequence for item in tail.items] == [1]
+    assert tail.next_cursor is None
+    assert [item.sequence for item in service.list(limit=None, states=states).items] == [5, 3, 1]
+    assert service.list(states=frozenset()).items == ()
+    assert service.list(states=frozenset({QueuedOperationState.COMPLETED})).next_cursor is None
+    assert [item.sequence for item in service.list_nonterminal().items] == [2, 4, 6]
+
+
+@pytest.mark.parametrize("invalid", [0, -1, True, 2**63, "2"])
+@pytest.mark.parametrize("field", ["limit", "cursor"])
+def test_public_queue_list_rejects_invalid_bounds(
+    tmp_path: Path, field: str, invalid: object
+) -> None:
+    service = _service(tmp_path)
+    with pytest.raises(BridgeError) as raised:
+        service.list(**{field: invalid})  # type: ignore[arg-type]
+    assert raised.value.code is ErrorCode.INVALID_ARGUMENT
 
 
 def test_submit_fails_fast_for_unresolved_quarantine_and_allows_resolved_history(
@@ -680,9 +757,7 @@ def test_effectful_host_nonterminal_only_allows_active_queue_recovery(
     )
     prepared = _insert_prepared_ledger(service, receipt.request_id)
 
-    assert (
-        host_request_blocks_mutations(prepared, queue_state=queue_state) is expected
-    )
+    assert host_request_blocks_mutations(prepared, queue_state=queue_state) is expected
 
 
 @pytest.mark.parametrize(

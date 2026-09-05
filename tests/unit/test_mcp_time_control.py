@@ -75,6 +75,7 @@ class _FakeUiTimeController:
         play_error: BridgeError | None = None,
         play_failure_state: UiTimeState | None = None,
         get_state_error: BridgeError | None = None,
+        set_rate_error: BridgeError | None = None,
     ) -> None:
         self.state = state
         self.pause_error = pause_error
@@ -82,6 +83,7 @@ class _FakeUiTimeController:
         self.play_error = play_error
         self.play_failure_state = play_failure_state
         self.get_state_error = get_state_error
+        self.set_rate_error = set_rate_error
         self.calls: list[tuple[str, TimeRate | None]] = []
         self.played = asyncio.Event()
 
@@ -105,6 +107,8 @@ class _FakeUiTimeController:
 
     async def set_rate(self, rate: TimeRate) -> UiTimeState:
         self.calls.append(("set_rate", rate))
+        if self.set_rate_error is not None:
+            raise self.set_rate_error
         self.state = _ui_state(self.state.state, rate)
         return self.state
 
@@ -592,7 +596,6 @@ async def test_cmo_exchange_holds_ui_time_gate_until_response_finishes(
         ("get_state", None),
         ("get_state", None),
         ("pause", None),
-        ("get_state", None),
     ]
 
 
@@ -696,7 +699,7 @@ async def test_time_get_and_idempotent_time_set_only_read_verified_state(
 
     assert result.changed is False
     assert result.before == result.after
-    assert controller.calls == [("get_state", None), ("get_state", None)]
+    assert controller.calls == [("get_state", None)]
 
 
 @pytest.mark.asyncio
@@ -721,7 +724,6 @@ async def test_time_set_pauses_before_rate_change_and_reads_back_result(
         ("get_state", None),
         ("pause", None),
         ("set_rate", TimeRate.X5),
-        ("get_state", None),
     ]
 
 
@@ -745,7 +747,75 @@ async def test_time_set_resumes_with_requested_rate_in_one_ui_action(
     assert controller.calls == [
         ("get_state", None),
         ("resume", TimeRate.X5),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pre_read", [True, False])
+async def test_time_set_identifies_failed_phase_without_retrying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pre_read: bool
+) -> None:
+    failure = BridgeError(ErrorCode.REQUEST_TIMEOUT, "helper timed out", {"phase": "read_rate"})
+    controller = _FakeUiTimeController(
+        _ui_state(SimulationRunState.RUNNING, TimeRate.X1),
+        get_state_error=failure if pre_read else None,
+        pause_error=None if pre_read else failure,
+    )
+    manager, _queue, _application = _manager(tmp_path, monkeypatch, controller=controller)
+
+    with pytest.raises(BridgeError) as caught:
+        await manager.time_set(state="paused")
+
+    assert caught.value.details["time_set_phase"] == ("pre_read" if pre_read else "pause")
+    assert caught.value.details["action_may_have_applied"] is (not pre_read)
+    assert caught.value.details["phase"] == "read_rate"
+    assert controller.calls == (
+        [("get_state", None)] if pre_read else [("get_state", None), ("pause", None)]
+    )
+
+
+@pytest.mark.asyncio
+async def test_time_set_rejects_mismatching_verified_action_snapshot_without_extra_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _FakeUiTimeController(
+        _ui_state(SimulationRunState.RUNNING, TimeRate.X1),
+        pause_result=_ui_state(SimulationRunState.RUNNING, TimeRate.X1),
+    )
+    manager, _queue, _application = _manager(tmp_path, monkeypatch, controller=controller)
+
+    with pytest.raises(BridgeError) as caught:
+        await manager.time_set(state="paused")
+
+    assert caught.value.details["time_set_phase"] == "verify_result"
+    assert caught.value.details["action_may_have_applied"] is True
+    assert controller.calls == [("get_state", None), ("pause", None)]
+
+
+@pytest.mark.asyncio
+async def test_time_set_retains_prior_verified_pause_when_rate_change_was_not_attempted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _FakeUiTimeController(
+        _ui_state(SimulationRunState.RUNNING, TimeRate.X1),
+        set_rate_error=BridgeError(
+            ErrorCode.REQUEST_TIMEOUT,
+            "rate preflight timed out",
+            {"action_status": "not_attempted", "action_may_have_applied": False},
+        ),
+    )
+    manager, _queue, _application = _manager(tmp_path, monkeypatch, controller=controller)
+
+    with pytest.raises(BridgeError) as caught:
+        await manager.time_set(state="paused", rate_code=TimeRate.X15.value)
+
+    assert caught.value.details["time_set_phase"] == "set_rate"
+    assert caught.value.details["prior_mutation_verified"] is True
+    assert caught.value.details["action_may_have_applied"] is True
+    assert controller.calls == [
         ("get_state", None),
+        ("pause", None),
+        ("set_rate", TimeRate.X15),
     ]
 
 
@@ -914,12 +984,8 @@ async def test_lineage_acceptance_requires_a_continuing_session_before_release(
         )
 
     assert caught.value.code is ErrorCode.INVALID_ARGUMENT
-    assert caught.value.message == (
-        "lineage acceptance requires an existing continuing session"
-    )
-    assert controller.calls == (
-        [] if session_case == "missing" else [("get_state", None)]
-    )
+    assert caught.value.message == ("lineage acceptance requires an existing continuing session")
+    assert controller.calls == ([] if session_case == "missing" else [("get_state", None)])
     assert application.calls == []
 
 

@@ -503,7 +503,7 @@ def test_event_nested_filters_enforce_documented_selector_shapes() -> None:
         ),
         (
             "RegularTime",
-            {"Interval": 0},
+            {"Interval": -1},
         ),
     ]
     for component_type, parameters in invalid_payloads:
@@ -516,6 +516,36 @@ def test_event_nested_filters_enforce_documented_selector_shapes() -> None:
                     "parameters_json": json.dumps(parameters),
                 }
             )
+
+
+@pytest.mark.parametrize("mode", ["add", "update"])
+@pytest.mark.parametrize("interval", [0, "0", 1, 300, "existing-interval-text"])
+def test_regular_time_preserves_zero_preset_and_existing_inputs(
+    mode: str, interval: int | str
+) -> None:
+    model = EventTriggerSetArgs.model_validate(
+        {
+            "mode": mode,
+            "component_id_or_name": "Regular trigger",
+            "component_type": "RegularTime",
+            "parameters_json": json.dumps({"Interval": interval}),
+        }
+    )
+
+    assert json.loads(model.parameters_json) == {"Interval": interval}
+
+
+@pytest.mark.parametrize("interval", [-1, True, 0.5, ""])
+def test_regular_time_rejects_negative_or_non_strict_interval(interval: object) -> None:
+    with pytest.raises(ValidationError):
+        EventTriggerSetArgs.model_validate(
+            {
+                "mode": "add",
+                "component_id_or_name": "Invalid regular trigger",
+                "component_type": "RegularTime",
+                "parameters_json": json.dumps({"Interval": interval}),
+            }
+        )
 
 
 def test_event_parameter_aliases_serialize_to_canonical_official_keys() -> None:
