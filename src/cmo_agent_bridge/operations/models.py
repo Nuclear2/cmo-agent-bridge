@@ -68,7 +68,21 @@ _AUTHORING_MODEL_EXPORTS = (
 )
 
 
+def _validate_spatial_query_id_bytes(value: str) -> str:
+    if len(value.encode("utf-8")) > 128:
+        raise ValueError("query_id must be at most 128 UTF-8 bytes")
+    return value
+
+
 NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
+SpatialQueryId: TypeAlias = Annotated[
+    str,
+    StringConstraints(min_length=1, max_length=128),
+    AfterValidator(_validate_spatial_query_id_bytes),
+]
+TerrainCoverText: TypeAlias = Annotated[str, StringConstraints(max_length=256)]
+Latitude: TypeAlias = Annotated[StrictFloat, Field(ge=-90, le=90)]
+Longitude: TypeAlias = Annotated[StrictFloat, Field(ge=-180, le=180)]
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 GuidList = Annotated[list[NonEmptyStr], Field(min_length=1)]
 OrderedReferencePointGuidList = Annotated[list[NonEmptyStr], Field(max_length=64)]
@@ -683,6 +697,29 @@ class CompatProbeArgs(StrictModel):
 
 class EmptyArgs(StrictModel):
     pass
+
+
+class GeographicPoint(StrictModel):
+    latitude: Latitude
+    longitude: Longitude
+
+
+class TerrainPointArgs(GeographicPoint):
+    pass
+
+
+class TerrainBatchItem(GeographicPoint):
+    query_id: SpatialQueryId
+
+
+class TerrainBatchArgs(StrictModel):
+    items: list[TerrainBatchItem] = Field(min_length=1, max_length=100)
+
+    @field_validator("items")
+    @classmethod
+    def validate_query_ids(cls, value: list[TerrainBatchItem]) -> list[TerrainBatchItem]:
+        _require_unique([item.query_id for item in value], "items.query_id")
+        return value
 
 
 class BridgeStatusArgs(StrictModel):
@@ -2196,6 +2233,31 @@ class UnitOperationalStatusResult(StrictModel):
 
 class UnitOperationalStatusBatchResult(StrictModel):
     items: list[UnitOperationalStatusResult] = Field(max_length=20)
+
+
+class TerrainPointResult(StrictModel):
+    latitude: float
+    longitude: float
+    elevation_m: float
+    is_land: bool
+    slope: float | None
+    cover_text: TerrainCoverText | None
+    cover_value: float | None
+    classification_reason: Literal[
+        "elevation <= 0",
+        "no land-cover data",
+        "invalid land-cover data",
+        "water land-cover",
+        "valid land",
+    ]
+
+
+class TerrainBatchItemResult(TerrainPointResult):
+    query_id: SpatialQueryId
+
+
+class TerrainBatchResult(StrictModel):
+    items: list[TerrainBatchItemResult] = Field(max_length=100)
 
 
 class ContactResult(StrictModel):

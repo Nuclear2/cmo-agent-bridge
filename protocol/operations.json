@@ -69,6 +69,55 @@
     "arguments_ast": {"type": "object", "properties": {}, "required": [], "no_extra_fields": true}
   },
   {
+    "name": "terrain.point",
+    "target": "cmo",
+    "base_class": "read",
+    "public_arguments_model": "TerrainPointArgs",
+    "wire_arguments_model": "TerrainPointArgs",
+    "wire_resolver": "model",
+    "effective_class_resolver": "constant",
+    "wire_result_factory": "TerrainPointResult",
+    "public_result_factory": "TerrainPointResult",
+    "recovery_factory": "none",
+    "confirmation_required": false,
+    "expose_mcp": true,
+    "trusted_fields": [],
+    "invariant_ids": [],
+    "arguments_ast": {
+      "type": "object",
+      "properties": {
+        "latitude": {"type": "number", "minimum": -90, "maximum": 90},
+        "longitude": {"type": "number", "minimum": -180, "maximum": 180}
+      },
+      "required": ["latitude", "longitude"],
+      "no_extra_fields": true
+    }
+  },
+  {
+    "name": "terrain.batch",
+    "target": "cmo",
+    "base_class": "read",
+    "public_arguments_model": "TerrainBatchArgs",
+    "wire_arguments_model": "TerrainBatchArgs",
+    "wire_resolver": "model",
+    "effective_class_resolver": "constant",
+    "wire_result_factory": "TerrainBatchResult",
+    "public_result_factory": "TerrainBatchResult",
+    "recovery_factory": "none",
+    "confirmation_required": false,
+    "expose_mcp": true,
+    "trusted_fields": [],
+    "invariant_ids": [],
+    "arguments_ast": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"type": "object", "properties": {"query_id": {"type": "string", "min_length": 1, "max_length": 128}, "latitude": {"type": "number", "minimum": -90, "maximum": 90}, "longitude": {"type": "number", "minimum": -180, "maximum": 180}}, "required": ["query_id", "latitude", "longitude"], "no_extra_fields": true}, "min_items": 1, "max_items": 100}
+      },
+      "required": ["items"],
+      "no_extra_fields": true
+    }
+  },
+  {
     "name": "side.list",
     "target": "cmo",
     "base_class": "read",

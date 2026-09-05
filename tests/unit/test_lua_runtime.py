@@ -784,6 +784,10 @@ def _run_lua(
     extra_mission_class: str | None = None,
     special_action_execute_effect: str = "none",
     side_losses_mode: str = "normal",
+    spatial_failure_mode: str = "none",
+    spatial_elevation_m: float | None = None,
+    spatial_cover_value: float | None = None,
+    spatial_cover_text: str | None = None,
 ) -> _LuaRun:
     assert not (export_failures_before_success and zero_export_results_before_success)
     assert target_api_return_mode in {
@@ -810,6 +814,13 @@ def _run_lua(
         "enumeration_error",
         "invalid_count",
         "oversize",
+    }
+    assert spatial_failure_mode in {
+        "none",
+        "elevation_error",
+        "elevation_nil",
+        "location_error",
+        "location_nil",
     }
     snapshot = create_runtime_snapshot()
     activation_id = uuid4()
@@ -991,6 +1002,8 @@ def _run_lua(
             "get_contact": [],
             "query_db": [],
             "tool_range": [],
+            "world_get_elevation": [],
+            "world_get_location": [],
             "set_time_compression": [],
             "get_side_posture": [],
             "weapon_allocation": [],
@@ -1417,6 +1430,43 @@ def _run_lua(
         assert to_here["latitude"] is not None
         assert to_here["longitude"] is not None
         return engagement_slant_range_nm if bool(use_slant) else engagement_horizontal_range_nm
+
+    def world_get_elevation(point: Any) -> float | None:
+        call = table_dict(point)
+        capture_call("world_get_elevation", call)
+        if spatial_failure_mode == "elevation_error":
+            raise RuntimeError("synthetic elevation failure")
+        if spatial_failure_mode == "elevation_nil":
+            return None
+        if spatial_elevation_m is not None:
+            return spatial_elevation_m
+        return 120.0 if float(cast(float, point["latitude"])) >= 26 else -45.0
+
+    def world_get_location(point: Any) -> Any | None:
+        call = table_dict(point)
+        capture_call("world_get_location", call)
+        if spatial_failure_mode == "location_error":
+            raise RuntimeError("synthetic location failure")
+        if spatial_failure_mode == "location_nil":
+            return None
+        is_land = float(cast(float, point["latitude"])) >= 26
+        return _lua_table(
+            lua,
+            {
+                "slope": 12.5 if is_land else 0.0,
+                "cover": _lua_table(
+                    lua,
+                    {
+                        "text": spatial_cover_text
+                        if spatial_cover_text is not None
+                        else ("Barren" if is_land else "Water"),
+                        "value": spatial_cover_value
+                        if spatial_cover_value is not None
+                        else (7 if is_land else 0),
+                    },
+                ),
+            },
+        )
 
     def delete_unit(descriptor: Any) -> bool:
         guid = str(descriptor["guid"])
@@ -2524,6 +2574,8 @@ def _run_lua(
     globals_.ScenEdit_GetSidePosture = get_side_posture
     globals_.ScenEdit_QueryDB = query_db
     globals_.Tool_Range = tool_range
+    globals_.World_GetElevation = world_get_elevation
+    globals_.World_GetLocation = world_get_location
     globals_.ScenEdit_WeaponAllocation = weapon_allocation
     globals_.ScenEdit_GetMissions = get_missions
     globals_.ScenEdit_GetMission = get_mission
@@ -3180,6 +3232,153 @@ def test_lua_unit_operational_status_batch_returns_narrow_input_order() -> None:
         "loadout_dbid": 501,
     }
     assert len(run.api_calls["get_unit"]) == 2
+
+
+def test_lua_terrain_point_returns_normalized_land_details() -> None:
+    run = _run_lua("terrain.point", {"latitude": 27.0, "longitude": 10.0})
+
+    assert run.result == {
+        "latitude": 27.0,
+        "longitude": 10.0,
+        "elevation_m": 120.0,
+        "is_land": True,
+        "slope": 12.5,
+        "cover_text": "Barren",
+        "cover_value": 7,
+        "classification_reason": "valid land",
+    }
+    assert run.api_calls["world_get_elevation"] == (
+        {"latitude": 27.0, "longitude": 10.0},
+    )
+    assert len(run.api_calls["world_get_location"]) == 1
+
+
+def test_lua_terrain_explicit_cover_classifies_below_sea_level_land() -> None:
+    run = _run_lua(
+        "terrain.point",
+        {"latitude": 25.0, "longitude": 10.0},
+        spatial_elevation_m=-28.0,
+        spatial_cover_value=7.0,
+        spatial_cover_text="Barren",
+    )
+
+    assert run.result == {
+        "latitude": 25.0,
+        "longitude": 10.0,
+        "elevation_m": -28.0,
+        "is_land": True,
+        "slope": 0.0,
+        "cover_text": "Barren",
+        "cover_value": 7.0,
+        "classification_reason": "valid land",
+    }
+
+
+def test_lua_terrain_batch_preserves_ids_order_and_water_classification() -> None:
+    run = _run_lua(
+        "terrain.batch",
+        {
+            "items": [
+                {"query_id": "land", "latitude": 27.5, "longitude": 10.0},
+                {"query_id": "water", "latitude": 25.5, "longitude": 11.0},
+            ]
+        },
+    )
+    result = cast(dict[str, JsonValue], run.result)
+    items = cast(list[dict[str, JsonValue]], result["items"])
+
+    assert [item["query_id"] for item in items] == ["land", "water"]
+    assert items[0]["is_land"] is True
+    assert items[1]["is_land"] is False
+    assert items[1]["classification_reason"] == "water land-cover"
+
+
+def test_lua_maximum_terrain_batch_is_checked_against_encoded_response_budget() -> None:
+    query_id_suffix = "q" * 124
+    run = _run_lua(
+        "terrain.batch",
+        {
+            "items": [
+                {
+                    "query_id": f"{index:03d}-{query_id_suffix}",
+                    "latitude": 27.0,
+                    "longitude": 10.0,
+                }
+                for index in range(100)
+            ]
+        },
+        spatial_cover_text="c" * 256,
+        expect_ok=False,
+    )
+
+    assert "terrain.batch result exceeds the safe response budget" in json.dumps(run.result)
+
+
+def test_lua_full_terrain_batch_with_typical_results_fits_encoded_response_budget() -> None:
+    run = _run_lua(
+        "terrain.batch",
+        {
+            "items": [
+                {
+                    "query_id": f"point-{index:03d}",
+                    "latitude": 27.0,
+                    "longitude": 10.0,
+                }
+                for index in range(100)
+            ]
+        },
+    )
+
+    encoded = json.dumps(run.result, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    assert len(encoded) < 48 * 1024
+
+
+def test_lua_terrain_cover_text_bound_fails_closed() -> None:
+    run = _run_lua(
+        "terrain.point",
+        {"latitude": 27.0, "longitude": 10.0},
+        spatial_cover_text="c" * 257,
+        expect_ok=False,
+    )
+    assert "World_GetLocation cover text exceeds the safe response bound" in json.dumps(
+        run.result
+    )
+
+
+@pytest.mark.parametrize(
+    ("operation", "arguments", "failure_mode", "error_text"),
+    [
+        (
+            "terrain.point",
+            {"latitude": 27.0, "longitude": 10.0},
+            "elevation_nil",
+            "World_GetElevation returned a non-numeric result",
+        ),
+        (
+            "terrain.batch",
+            {"items": [{"query_id": "one", "latitude": 27.0, "longitude": 10.0}]},
+            "location_error",
+            "World_GetLocation failed",
+        ),
+    ],
+)
+def test_lua_spatial_query_failures_are_explicit_and_non_mutating(
+    operation: str,
+    arguments: dict[str, object],
+    failure_mode: str,
+    error_text: str,
+) -> None:
+    run = _run_lua(
+        operation,
+        arguments,
+        expect_ok=False,
+        spatial_failure_mode=failure_mode,
+    )
+
+    assert error_text in json.dumps(run.result)
+    assert run.api_calls["add_unit"] == ()
+    assert run.set_unit_calls == ()
+    assert run.api_calls["add_reference_point"] == ()
 
 
 @pytest.mark.parametrize(

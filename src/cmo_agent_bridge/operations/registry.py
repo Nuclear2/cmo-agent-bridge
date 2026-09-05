@@ -823,7 +823,7 @@ class OperationRegistry:
             self.count(target=ExecutionTarget.LOCAL),
             self.count(expose_mcp=True),
         )
-        expected = (62, 58, 4, 54)
+        expected = (64, 60, 4, 56)
         if actual != expected:
             raise RuntimeError(
                 f"operation registry surface mismatch: expected {expected}, got {actual}"

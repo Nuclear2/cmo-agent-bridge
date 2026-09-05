@@ -289,6 +289,114 @@
       }
     },
     {
+      "caller_arguments": {
+        "latitude": 27.0,
+        "longitude": 10.0
+      },
+      "id": "terrain.point:valid",
+      "invariant_id": null,
+      "operation": "terrain.point",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "latitude": 27.0,
+        "longitude": 10.0
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "latitude": 27.0,
+        "longitude": 10.0
+      },
+      "id": "terrain.point:invalid-extra",
+      "invariant_id": null,
+      "operation": "terrain.point",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "latitude": 27.0,
+        "longitude": 10.0
+      }
+    },
+    {
+      "caller_arguments": {
+        "items": [
+          {
+            "latitude": 27.0,
+            "longitude": 10.0,
+            "query_id": "point-1"
+          },
+          {
+            "latitude": 25.0,
+            "longitude": 11.0,
+            "query_id": "point-2"
+          }
+        ]
+      },
+      "id": "terrain.batch:valid",
+      "invariant_id": null,
+      "operation": "terrain.batch",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "items": [
+          {
+            "latitude": 27.0,
+            "longitude": 10.0,
+            "query_id": "point-1"
+          },
+          {
+            "latitude": 25.0,
+            "longitude": 11.0,
+            "query_id": "point-2"
+          }
+        ]
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "items": [
+          {
+            "latitude": 27.0,
+            "longitude": 10.0,
+            "query_id": "point-1"
+          },
+          {
+            "latitude": 25.0,
+            "longitude": 11.0,
+            "query_id": "point-2"
+          }
+        ]
+      },
+      "id": "terrain.batch:invalid-extra",
+      "invariant_id": null,
+      "operation": "terrain.batch",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "items": [
+          {
+            "latitude": 27.0,
+            "longitude": 10.0,
+            "query_id": "point-1"
+          },
+          {
+            "latitude": 25.0,
+            "longitude": 11.0,
+            "query_id": "point-2"
+          }
+        ]
+      }
+    },
+    {
       "caller_arguments": {},
       "id": "side.list:valid",
       "invariant_id": null,
@@ -5733,5 +5841,5 @@
       }
     }
   ],
-  "manifest_sha256": "7733ae76ba4f1c3c1ae54c0306a9a1cd672baba5297d0febfd4c0e4422e778c8"
+  "manifest_sha256": "39e3d445b8c1fef95a8af8f49fbcd7cf9410e4fae636e4037899c786fa671196"
 }

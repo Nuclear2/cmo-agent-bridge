@@ -2364,6 +2364,124 @@ function UnitRead.operational_status_batch_result(arguments)
     return Json.object({ items = items })
 end
 
+SpatialRead = {}
+
+SpatialRead.QUERY_ID_MAX_BYTES = 128
+SpatialRead.COVER_TEXT_MAX_BYTES = 256
+SpatialRead.RESULT_BUDGET_BYTES = 48 * 1024
+
+function SpatialRead.bounded_text(value, field_name, maximum_bytes, nullable)
+    if value == nil or value == Json.null then
+        if nullable then
+            return Json.null
+        end
+        error(field_name .. " returned no result")
+    end
+    local rendered = tostring(value)
+    if rendered == "" and not nullable then
+        error(field_name .. " returned an empty result")
+    end
+    if #rendered > maximum_bytes then
+        error(field_name .. " exceeds the safe response bound")
+    end
+    return rendered
+end
+
+function SpatialRead.query_id(value)
+    return SpatialRead.bounded_text(
+        value,
+        "spatial query_id",
+        SpatialRead.QUERY_ID_MAX_BYTES,
+        false
+    )
+end
+
+function SpatialRead.batch_result(operation, items)
+    local result = Json.object({ items = items })
+    if #Json.encode(result) > SpatialRead.RESULT_BUDGET_BYTES then
+        error(operation .. " result exceeds the safe response budget")
+    end
+    return result
+end
+
+function SpatialRead.point(value)
+    return {
+        latitude = number_or(value.latitude, 0),
+        longitude = number_or(value.longitude, 0),
+    }
+end
+
+function SpatialRead.terrain_point_result(arguments, query_id)
+    local point = SpatialRead.point(arguments)
+    local elevation_ok, elevation_value = pcall(World_GetElevation, point)
+    if not elevation_ok then
+        error("World_GetElevation failed: " .. text_or(elevation_value, "unknown error"))
+    end
+    local elevation = nullable_number(elevation_value)
+    if elevation == Json.null then
+        error("World_GetElevation returned a non-numeric result")
+    end
+
+    local location_ok, location = pcall(World_GetLocation, point)
+    if not location_ok then
+        error("World_GetLocation failed: " .. text_or(location, "unknown error"))
+    end
+    if location == nil or location == Json.null then
+        error("World_GetLocation returned no result")
+    end
+
+    local cover = safe_get(location, { "cover", "Cover" })
+    local slope = nullable_number(safe_get(location, { "slope", "Slope" }))
+    local cover_text = Json.null
+    local cover_value = Json.null
+    if cover ~= nil and cover ~= Json.null then
+        cover_text = SpatialRead.bounded_text(
+            safe_get(cover, { "text", "Text" }),
+            "World_GetLocation cover text",
+            SpatialRead.COVER_TEXT_MAX_BYTES,
+            true
+        )
+        cover_value = nullable_number(safe_get(cover, { "value", "Value" }))
+    end
+
+    local is_land = elevation > 0
+    local reason = elevation <= 0 and "elevation <= 0" or "no land-cover data"
+    if cover == nil or cover == Json.null then
+        reason = "no land-cover data"
+    elseif cover_value == Json.null then
+        reason = "invalid land-cover data"
+    elseif cover_value == 0 then
+        is_land = false
+        reason = "water land-cover"
+    else
+        is_land = true
+        reason = "valid land"
+    end
+
+    local result = {
+        latitude = point.latitude,
+        longitude = point.longitude,
+        elevation_m = elevation,
+        is_land = is_land,
+        slope = slope,
+        cover_text = cover_text,
+        cover_value = cover_value,
+        classification_reason = reason,
+    }
+    if query_id ~= nil then
+        result.query_id = SpatialRead.query_id(query_id)
+    end
+    return Json.object(result)
+end
+
+function SpatialRead.terrain_batch_result(arguments)
+    local items = Json.array()
+    for _, item in ipairs(collect(arguments.items)) do
+        items[#items + 1] = SpatialRead.terrain_point_result(item, item.query_id)
+    end
+    return SpatialRead.batch_result("terrain.batch", items)
+end
+
 local function unit_damage_result(unit)
     local damage = safe_get(unit, { "damage", "Damage" })
     if damage == nil or damage == Json.null then
@@ -8911,6 +9029,10 @@ local function dispatch()
         handler = function() return status_result(lineage_id, activation_id) end
     elseif operation == "scenario.get" then
         handler = function() return scenario_result(scenario, lineage_id) end
+    elseif operation == "terrain.point" then
+        handler = function() return SpatialRead.terrain_point_result(arguments) end
+    elseif operation == "terrain.batch" then
+        handler = function() return SpatialRead.terrain_batch_result(arguments) end
     elseif operation == "scenario.time_compression.set" then
         handler = function() return scenario_time_compression_set_result(arguments) end
     elseif operation == "side.list" then

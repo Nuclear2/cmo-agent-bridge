@@ -3705,10 +3705,10 @@ async def test_unit_add_real_peer_completed_preserves_nonempty_guid_and_terminal
     recovery_schema = command.invocation.recovery_schema
     assert recovery_schema is not None
     assert command.invocation.result_schema.schema_id == (
-        "4bad6cd4f066579e431779734b2f9ce7284096e67fe43dc977f11cdd18e7a50a"
+        "b5aa364f09c976cf598fd1c583d234db4f28062708f61491548164f4cfabe33a"
     )
     assert recovery_schema.schema_id == (
-        "d7fbf69443be924cfc3ef05dfb322b3496e2383a7935ba64ec53bf715c5c4eec"
+        "bdc8231a1b2b0426442d0c22e44ba074b77adb1d56e4d2dff9e02a2d276724a7"
     )
     trace: list[str] = []
     peer = _peer(harness, trace=trace)
@@ -3760,10 +3760,10 @@ async def test_dynamic_apply_profile_completed_freezes_effective_mutation_and_ro
     assert command.invocation.contract.base_class is OperationClass.DYNAMIC
     assert command.invocation.effective_class is OperationClass.MUTATION
     assert command.invocation.result_schema.schema_id == (
-        "5e406384b2a70e4a7d08e8d78d8dfeed2fa984eda8ef3772a89028ed16c2721a"
+        "06c186c3959960a8d906b40807d1469663e06a07663977d70666bb940404fccf"
     )
     assert recovery_schema.schema_id == (
-        "8b9526c33b0abd030cd5042648e30886bebcc8056e3bd96e9cefeda136d14631"
+        "d68b38a6ab762a39dd38c8bb110eac17681bba9c12b7e0250379f80b030eacf8"
     )
     different_step = OPERATION_REGISTRY.resolve_invocation(
         "compat.probe.step",
@@ -3821,10 +3821,10 @@ async def test_trusted_unit_delete_completed_uses_frozen_proof_without_reauthori
     assert command.invocation.contract.base_class is OperationClass.DESTRUCTIVE
     assert command.invocation.effective_class is OperationClass.DESTRUCTIVE
     assert command.invocation.result_schema.schema_id == (
-        "4a76cc0da8689bf045dbcb6d377ac39926d7baa1f754c8e71efb4e9893c5ea9c"
+        "d277441af0c9d63f8a286489d372dfa7fbc7cd1e26ec3004e9d9b233ba2ebf51"
     )
     assert recovery_schema.schema_id == (
-        "fcc990e69df5cf68e5a5752fc1a0f3a0889b27a0b78a554720840c45d48bd361"
+        "1dd92808c2b604037d2bbd94f0c4f37f7b4818b6847c8bfac7ac1f72f0d2fea5"
     )
     assert command.invocation.public_arguments.model_dump(mode="json") == {
         "unit_guid": "UNIT-DELETE"
@@ -9069,10 +9069,10 @@ async def test_unit_add_missing_guid_raw_response_is_parser_failure_without_arti
     assert recovery_schema is not None
     assert command.invocation.effective_class is OperationClass.MUTATION
     assert command.invocation.result_schema.schema_id == (
-        "4bad6cd4f066579e431779734b2f9ce7284096e67fe43dc977f11cdd18e7a50a"
+        "b5aa364f09c976cf598fd1c583d234db4f28062708f61491548164f4cfabe33a"
     )
     assert recovery_schema.schema_id == (
-        "d7fbf69443be924cfc3ef05dfb322b3496e2383a7935ba64ec53bf715c5c4eec"
+        "bdc8231a1b2b0426442d0c22e44ba074b77adb1d56e4d2dff9e02a2d276724a7"
     )
     expected_error_payload: dict[str, JsonValue] = {
         "code": ErrorCode.PROTOCOL_ERROR.value,
