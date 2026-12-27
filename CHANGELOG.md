@@ -2,7 +2,7 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
-## [Unreleased]
+## [0.11.0] - 2026-12-27 (Preview)
 
 - 新增只读地形工具 `cmo_terrain_point` 和 `cmo_terrain_batch`。一次最多取 100 个点，
   按输入顺序返回海拔、坡度、覆盖类型和海陆判断。感谢 [@keymaster4225](https://github.com/keymaster4225)
@@ -13,6 +13,8 @@
 - 部署前即可检查本地队列；同一会话再次准备时会复查并修复失效的部署。
 - `cmo_unit_get` 能独立读取当前航线。`cmo_watch` 返回日志回读起点、过滤数量和超出模拟时间
   预算的秒数。补充近失、接触年龄、空 WRA 和队列时间戳的判读说明。
+
+[Steam 版实测与适用范围](docs/validation-0.11.0.md) · [地形采样示例](docs/spatial-queries.md)
 
 ## [0.10.1] - 2026-12-27 (Preview)
 

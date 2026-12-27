@@ -12,7 +12,7 @@
 
 ![CMO Agent Bridge：在 Windows 上连接 Agent 与 Command: Modern Operations](docs/assets/cmo-agent-bridge-cover.png)
 
-[下载 v0.10.1](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.10.1) ·
+[下载 v0.11.0](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.11.0) ·
 [快速上手](docs/quickstart.md) ·
 [各框架安装](docs/frameworks/README.md) ·
 [CMO Lua API](https://commandlua.github.io/)
@@ -34,8 +34,8 @@ ROE、时间限制与胜负标准，再开始态势评估和部署；其他阵�
 单位深读战备、载荷和库存。这样既能看清数百个单位的整体编成，也不会把时间和上下文浪费在无关
 单位的完整字段上。
 
-> **v0.10.1 预览版。** 新功能在 Windows、CMO Build 1900.27 上用想定副本测试。
-> [查看实测结果和已知限制](docs/validation-0.10.1.md)。
+> **v0.11.0 预览版。** 新功能在 Windows、CMO Build 1900.27 上用想定副本测试。
+> [查看实测结果和已知限制](docs/validation-0.11.0.md)。
 
 ## 你可以直接这样说
 
@@ -46,6 +46,9 @@ ROE、时间限制与胜负标准，再开始态势评估和部署；其他阵�
 > 暂时不要修改想定。
 
 > 在现有两个 CAP 区中间创建一个新任务区，把所有 J-36 分配过去；完成后读回任务和分配结果。
+
+> 读一下这艘船当前的航线，按顺序查每个航点的海拔或水深，把可能落在陆地上的点标出来。
+> 先别改航线。
 
 > 看看这支 CAP 到底飞起来几架，有几架在区内。再观察 5 分钟想定时间，出现新接触或
 > 有飞机受损就告诉我，不用替我暂停。
@@ -88,7 +91,7 @@ uv --version
 $installer = Join-Path $env:TEMP "install-codex-desktop.ps1"
 Invoke-WebRequest `
   -UseBasicParsing `
-  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.1/install-codex-desktop.ps1" `
+  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.11.0/install-codex-desktop.ps1" `
   -OutFile $installer
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
 ```
@@ -140,7 +143,7 @@ OpenCode、Cursor、Qoder 和通用 MCP 客户端的配置见[各框架安装](d
 插件仍固定使用同版本 wheel：
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.1/cmo_agent_bridge-0.10.1-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.11.0/cmo_agent_bridge-0.11.0-py3-none-any.whl"
 ```
 
 升级已有安装时，先用旧/当前版本确认 `cmo_queue_status` 中 `queued=0`、`active=0`，并让 worker
@@ -213,6 +216,8 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 |---|---|---|
 | 开局有哪些兵力，原有任务区和航线怎么画的 | `cmo_scenario_file_get` | 不需要。读取指定文件保存时的玩家方 |
 | 这一刻我方是谁，有哪些任务、接触和单位 | `cmo_situation_get` | 需要。一次轮询取得同一时刻的概览 |
+| 某单位当前按什么顺序经过哪些航点 | `cmo_unit_get` | 需要。读取当前航线，与任务飞行计划分开 |
+| 给定坐标的高程、坡度和地表类型 | `cmo_terrain_point`、`cmo_terrain_batch` | 需要。一次最多查 100 个点，不判断整段航路是否可通行 |
 | 想定结束时的战损、消耗和得分 | `cmo_scenario_end_report_get` | 不需要。读取已记录的终局快照 |
 
 离线读档不会获取未保存的修改，也不往想定里写数据。[快速上手](docs/quickstart.md)有命令示例。
@@ -254,8 +259,8 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 想知道「刚才发生了什么」，让 Agent 在操作前用 `cmo_situation_delta` 记一个检查点，事后用
 同一个游标比较。想等到出现某种变化再看，则用 `cmo_watch`。它只在这次调用期间采样，默认不会
 暂停或改变倍速。高倍速下可能跨过指定时刻，短暂变化也可能落在两次采样之间。
-按关键词等消息时，`message_cursor` 会越过不匹配的记录。想留着复盘，就另外保存原生日志的
-游标。当前源码还会返回 `log_replay_cursor`，用它可以从本次观察的起点回读。
+按关键词等消息时，`message_cursor` 会越过不匹配的记录。想留着复盘，用
+`log_replay_cursor` 从本次观察的起点回读，或提前保存原生日志的游标。
 [调用示例](plugins/cmo-agent-bridge/skills/operate-cmo/references/mission-workflows.md)
 
 ## 写操作与暂停
@@ -381,7 +386,8 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 - [快速上手](docs/quickstart.md)
 - [安装、升级与卸载](docs/installation.md)
 - [各 Agent 框架配置](docs/frameworks/README.md)
-- [地形采样：单点与批量查询（当前源码）](docs/spatial-queries.md)
+- [地形采样：单点与批量查询](docs/spatial-queries.md)
+- [0.11.0 实机验证](docs/validation-0.11.0.md)
 - [0.10.1 实机验证](docs/validation-0.10.1.md)
 - [0.10.0 实机验证](docs/validation-0.10.0.md)
 - [0.9.0 实机验证](docs/validation-0.9.0.md)
@@ -392,8 +398,8 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 
 ## 项目状态
 
-- 当前版本：[`v0.10.1 Preview`](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.10.1)
-- 已验证环境：Windows；0.10.1 新功能在 CMO Build 1900.27 测试，历史版本也测试过 Build 1868
+- 当前版本：[`v0.11.0 Preview`](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.11.0)
+- 已验证环境：Windows；0.11.0 新功能在 CMO Build 1900.27 测试，历史版本也测试过 Build 1868
 - Python：3.12，由 `uv` 隔离管理
 - 许可证：[MIT](LICENSE)
 
