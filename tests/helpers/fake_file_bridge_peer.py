@@ -43,7 +43,7 @@ class Delay:
 @dataclass(frozen=True, slots=True)
 class WritePartialThenComplete:
     response: Respond
-    delay_seconds: float = 0.02
+    finish_write: asyncio.Event
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,15 +317,12 @@ class FakeFileBridgePeer:
             partial = action
             if type(partial.response) is not Respond:
                 raise ValueError("partial response action requires an exact Respond")
-            delay = _validated_number(
-                partial.delay_seconds,
-                "fake peer partial-write delay",
-                allow_zero=False,
-            )
+            if type(partial.finish_write) is not asyncio.Event:
+                raise ValueError("partial response action requires a completion event")
             response = self._snapshot_action(partial.response)
             if type(response) is not Respond:
                 raise AssertionError("fake peer action normalization drifted")
-            return WritePartialThenComplete(response=response, delay_seconds=delay)
+            return WritePartialThenComplete(response=response, finish_write=partial.finish_write)
         if type(action) is WriteMismatchedDelivery:
             mismatch = action
             if type(mismatch.response) is not Respond:
@@ -493,7 +490,7 @@ class FakeFileBridgePeer:
             if split >= len(raw):
                 raise AssertionError("fake peer partial response is not a strict prefix")
             self._write_response(delivery.request_id, raw[:split], trace=False)
-            await asyncio.sleep(partial.delay_seconds)
+            await partial.finish_write.wait()
             self._write_response(delivery.request_id, raw)
             return
         if type(action) is WriteMismatchedDelivery:

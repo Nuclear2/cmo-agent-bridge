@@ -28,6 +28,7 @@ from cmo_agent_bridge.protocol.canonical import canonical_body_bytes, prepare_de
 from cmo_agent_bridge.protocol.lua_delivery import render_delivery_lua, render_idle_lua
 from cmo_agent_bridge.protocol.manifest import ManifestCatalog, ReleaseBinding
 from cmo_agent_bridge.protocol.models import ExchangeCommand, RequestBody
+from cmo_agent_bridge.protocol.response import RetryableResponseJsonError
 from cmo_agent_bridge.protocol.response_models import (
     CompletedSettlement,
     RejectedSettlement,
@@ -2792,18 +2793,34 @@ async def test_success_happens_before_trace_and_cleanup_after_unlock(
 @pytest.mark.asyncio
 async def test_waiter_accepts_partial_response_completion_across_shared_budget_halves(
     harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     transport = _transport(harness, response_poll_seconds=0.01)
-    command = replace(_scenario_command(harness), timeout=0.5)
+    command = replace(_scenario_command(harness), timeout=2.0)
     peer = _peer(harness)
     response = Respond(result=peer.result_for(command.invocation))
-    peer.enqueue(WritePartialThenComplete(response=response, delay_seconds=0.3))
+    finish_write = asyncio.Event()
+    peer.enqueue(WritePartialThenComplete(response=response, finish_write=finish_write))
+    original_wait = transport_module.ResponseWaiter.wait
+
+    async def finish_after_first_half(
+        waiter: transport_module.ResponseWaiter,
+        timeout_seconds: float | None,
+    ) -> ResponseArtifact:
+        try:
+            return await original_wait(waiter, timeout_seconds)
+        except RetryableResponseJsonError:
+            finish_write.set()
+            raise
+
+    monkeypatch.setattr(transport_module.ResponseWaiter, "wait", finish_after_first_half)
     artifact: ResponseArtifact | None = None
 
     async with peer:
         async with transport.session() as channel:
             artifact = await channel.exchange(command)
 
+    assert finish_write.is_set()
     assert artifact is not None
     assert (
         artifact.accepted_response.envelope.delivery_id == peer.observed_deliveries[0].delivery_id

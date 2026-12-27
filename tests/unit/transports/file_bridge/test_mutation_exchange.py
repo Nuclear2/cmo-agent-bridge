@@ -36,6 +36,7 @@ from cmo_agent_bridge.protocol.models import (
     RequestBody,
     ResponseExpectation,
 )
+from cmo_agent_bridge.protocol.response import RetryableResponseJsonError
 from cmo_agent_bridge.protocol.response_models import (
     AcceptedResponse,
     CompletedSettlement,
@@ -79,6 +80,7 @@ from cmo_agent_bridge.transports.file_bridge.process_guard import (
     ProcessInfo,
 )
 from cmo_agent_bridge.transports.file_bridge.recovery import RecoveryManager
+import cmo_agent_bridge.transports.file_bridge.response_waiter as waiter_module
 from cmo_agent_bridge.transports.file_bridge.response_waiter import ResponseWaiter
 from cmo_agent_bridge.transports.file_bridge.transport import (
     FileBridgeTransport,
@@ -3007,16 +3009,32 @@ async def test_unit_set_real_peer_completed_is_artifact_first_terminal_and_unlin
 @pytest.mark.asyncio
 async def test_mutation_partial_response_outlives_three_polls_without_quarantine(
     harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    command = _command(harness, timeout=0.5)
+    command = _command(harness, timeout=2.0)
     expected = _completed_artifact(command).accepted_response.settlement
     assert type(expected) is CompletedSettlement
     trace: list[str] = []
     peer = _peer(harness, trace=trace)
+    finish_write = asyncio.Event()
+    partial_polls = 0
+    parse = waiter_module.parse_inst_response
+
+    def count_partial_polls(raw: bytes, expectation: ResponseExpectation) -> AcceptedResponse:
+        nonlocal partial_polls
+        try:
+            return parse(raw, expectation)
+        except RetryableResponseJsonError:
+            partial_polls += 1
+            if partial_polls == 4:
+                finish_write.set()
+            raise
+
+    monkeypatch.setattr(waiter_module, "parse_inst_response", count_partial_polls)
     peer.enqueue(
         WritePartialThenComplete(
             response=Respond(result=expected.result),
-            delay_seconds=0.2,
+            finish_write=finish_write,
         )
     )
     harness.paths.pending_file.parent.mkdir(parents=True, exist_ok=True)
@@ -3030,6 +3048,7 @@ async def test_mutation_partial_response_outlives_three_polls_without_quarantine
             assert not concrete._poisoned  # pyright: ignore[reportPrivateUsage]
             assert not concrete._mutation_exchange._requires_fresh_session()  # pyright: ignore[reportPrivateUsage]
 
+    assert partial_polls >= 4
     assert artifact is not None
     assert artifact.accepted_response.settlement == expected
     request = transport.ledger.get_request(command.request_id)
