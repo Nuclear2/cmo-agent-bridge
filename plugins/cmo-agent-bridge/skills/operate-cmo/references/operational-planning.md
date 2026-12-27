@@ -214,9 +214,9 @@ policy for the operational role, and unit overrides only for justified exception
 Configure only fields marked `CURRENT` in [tool-catalog.md](tool-catalog.md). Use relative
 reference points for moving geometry, real task pools and child packages for package structure,
 mission flight plans for takeoff/TOT synchronization, and mission-level AAR settings for tanker
-policy. Keep operation-planner phases/dependencies, automatic multi-mission queues, and
-generated-flight waypoint mutation in the plan only as explicit non-current dependencies with a
-manual implementation, approximation, or blocker.
+policy. Put modeled timing and completion dependencies in `cmo_operation_set` and
+`cmo_mission_planner_set`; retain decision points involving uncertain information or player
+judgment as manual gates. Check the next phase against effective, not merely assigned, units.
 
 ### 7. Execute in bounded decision windows
 
@@ -528,9 +528,9 @@ For a task-pool, package, TOT, or tanker-dependent operation:
 7. generate flights from exactly one target-time or takeoff-time schedule, resolve the request, and
    inspect all returned flights and courses;
 8. keep all package missions inactive until the synchronized architecture is ready;
-9. state which dependencies remain manual decision gates because the bridge does not expose
-   operation-planner phase/dependency fields, automatic multi-mission queues, or waypoint
-   mutation.
+9. read back H/L anchors, phase, dependency graph and per-unit mission queues. Verify generated
+   routes after edits. Record the decisions that remain manual, including any plan that returned
+   `no_new_flights` or an unverified result.
 
 Use the current primitives to build a real CMO package architecture rather than simulating one
 through naming alone. Still verify effective movement, parent/child persistence, flight timing,

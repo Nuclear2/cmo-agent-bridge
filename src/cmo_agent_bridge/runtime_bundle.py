@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 from importlib.resources import files
+from typing import cast
 
 from cmo_agent_bridge import __version__
+from cmo_agent_bridge.operations.generated_manifest import OPERATIONS
 from cmo_agent_bridge.operations.registry import OPERATION_REGISTRY
 from cmo_agent_bridge.protocol.manifest import canonical_manifest_bytes
 from cmo_agent_bridge.protocol.runtime import RuntimeSnapshot, revalidate_runtime_snapshot
@@ -25,8 +27,30 @@ _PLACEHOLDERS = {
 }
 
 
+def _write_selectors() -> bytes:
+    """Keep Lua's pre-dispatch rejection evidence in sync with the host contracts."""
+    keys: list[str] = []
+    for entry in OPERATIONS:
+        if entry["target"] != "cmo":
+            continue
+        if entry["base_class"] in ("mutation", "destructive"):
+            keys.append(str(entry["name"]))
+        elif entry["base_class"] == "dynamic":
+            mapping = cast(dict[str, str | dict[str, str]], entry["resolver_data"])
+            for selector, policy in mapping.items():
+                kind = policy["class"] if isinstance(policy, dict) else policy
+                if kind in ("mutation", "destructive"):
+                    keys.append(f"{entry['name']}:{selector}")
+    return ",\n".join(f"    [{lua_byte_string(k.encode())}] = true" for k in keys).encode("ascii")
+
+
 def dispatcher_template_bytes() -> bytes:
-    return files("cmo_agent_bridge.runtime_assets").joinpath(_TEMPLATE_NAME).read_bytes()
+    assets = files("cmo_agent_bridge.runtime_assets")
+    template = assets.joinpath(_TEMPLATE_NAME).read_bytes()
+    # Render one self-contained file for retail Lua. Include all source fragments
+    # in the identity so a local helper update also forces a fresh prepare.
+    template = template.replace(b"@@PLANNING@@", assets.joinpath("planning.lua.tmpl").read_bytes())
+    return template.replace(b"@@WRITE_SELECTORS@@", _write_selectors())
 
 
 def create_runtime_snapshot() -> RuntimeSnapshot:

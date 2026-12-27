@@ -12,14 +12,16 @@
 
 ![CMO Agent Bridge：在 Windows 上连接 Agent 与 Command: Modern Operations](docs/assets/cmo-agent-bridge-cover.png)
 
-[下载 v0.8.0](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.8.0) ·
+[下载 v0.9.0](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.9.0) ·
 [快速上手](docs/quickstart.md) ·
 [各框架安装](docs/frameworks/README.md) ·
 [CMO Lua API](https://commandlua.github.io/)
 
-CMO Agent Bridge 将推演和想定制作中常用的 Lua API 整理成结构化 MCP 工具。Agent
-可以读取战场态势、创建任务、分配兵力、规划航路和加油，也可以协助制作单位、天气与事件。
-所有通信都留在本机，CMO 侧使用两个很短的独立事件：命令轮询，以及结束时的一次性记录。
+拿到一个新想定，可以先让 Agent 读简报、盘点兵力、按已有参考点拟一份开局计划。
+这一步只读本机的 `.scen` 或 `.save`，不用启动游戏。等你看完方案，再连接 CMO，按当前态势
+核对计划、画任务区、分配兵力、安排任务的先后顺序。
+
+Bridge 通过本地 MCP 工具和两个独立的 CMO 事件工作：一个轮询命令，一个在想定结束时记录结果。
 
 Agent 也可以直接读取 CMO 已有的 `Logs\YYYY-MM-DD_HH.mm.ss.txt` 消息日志。这个读取不经过 Lua，
 不会改写日志目录，想定暂停时仍然可用，可用于接收剧本消息、事件结果和排查意外暂停。
@@ -31,10 +33,13 @@ ROE、时间限制与胜负标准，再开始态势评估和部署；其他阵�
 单位深读战备、载荷和库存。这样既能看清数百个单位的整体编成，也不会把时间和上下文浪费在无关
 单位的完整字段上。
 
-> **当前版本是 v0.8.0 预览版。** 已在 Windows、CMO Build 1868 上验证；第一次接入建议使用
-> 想定副本。
+> **v0.9.0 预览版。** 新功能在 Windows、CMO Build 1900.27 上用想定副本测试。
+> [查看实测结果和已知限制](docs/validation-0.9.0.md)。
 
 ## 你可以直接这样说
+
+> 先读这个想定文件，列出我方任务、基地、已分配的兵力和可用的参考点，拟一份开局方案。
+> 游戏先别动。
 
 > 以 `LIVE_PLAYER` 模式连接当前想定。先汇总我方空中态势和已知威胁，再给出 CAP 调整建议，
 > 暂时不要修改想定。
@@ -48,8 +53,8 @@ ROE、时间限制与胜负标准，再开始态势评估和部署；其他阵�
 
 | 场景 | 可以完成的工作 |
 |---|---|
-| 推演 | 态势评估、任务规划、兵力分配、条令与 WRA、EMCON、航路、加油、交战和时间倍率 |
-| 想定制作 | 阵营、单位、任务、天气、时间线、事件、Special Action、计分和部分库存设置 |
+| 推演 | 态势评估、任务依赖、单位多任务队列、兵力分配、条令与 WRA、EMCON、航线、加油和时控 |
+| 想定制作 | 阵营与单位、驻场和编队、区域、任务与航点、天气、时间线、事件、Special Action 和计分 |
 | 测试与裁决 | 受控注入、想定检查、故障诊断和裁决记录 |
 
 ## 快速开始（Windows）
@@ -79,7 +84,7 @@ uv --version
 $installer = Join-Path $env:TEMP "install-codex-desktop.ps1"
 Invoke-WebRequest `
   -UseBasicParsing `
-  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.8.0/install-codex-desktop.ps1" `
+  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.9.0/install-codex-desktop.ps1" `
   -OutFile $installer
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
 ```
@@ -131,7 +136,7 @@ OpenCode、Cursor、Qoder 和通用 MCP 客户端的配置见[各框架安装](d
 插件仍固定使用同版本 wheel：
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.8.0/cmo_agent_bridge-0.8.0-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.9.0/cmo_agent_bridge-0.9.0-py3-none-any.whl"
 ```
 
 升级已有安装时，先用旧/当前版本确认 `cmo_queue_status` 中 `queued=0`、`active=0`，并让 worker
@@ -167,9 +172,10 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 
 3. 把这一组 trigger 和 action 关联到结束记录 event。需要保留配置时，由玩家另存想定副本。
 
-已有命令轮询的想定可以直接连接：Agent 会在连接成功后的首次态势读取窗口内检查、补挂结束记录
-事件；玩家已确认两个事件都挂好时，就跳过检查。这个过程依赖时间流动，但不会为检查单独反复
-释放、暂停时间，也不会自动保存想定。只读任务不补挂。原有连接诊断和故障恢复流程不变。
+已有命令轮询的想定可以直接连接。正常推演时，Agent 会趁开局读取态势调用一次
+`cmo_end_capture_ensure()`，检查或补挂固定的结束记录事件。返回 `verified=true` 且状态为
+`existing` 或 `created` 才算就绪。已有配置冲突时保留原样，不自动修复或保存。只读任务、
+玩家已确认两个事件齐全时都跳过这一步。
 `prepare` 本身只部署文件，不创建想定事件。
 两个 trigger 不要合到同一个 event，也不要在推演途中手动运行结束记录 action。
 完整说明见[安装文档](docs/installation.md)。
@@ -192,9 +198,21 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 仍然超时，检查轮询 event 是否启用且允许重复。如果 Agent 中没有出现 `cmo_*` 工具，检查插件与
 `uvx` 后重启 Agent 并新建任务。
 
+## 读存档，还是读游戏？
+
+| 你要知道什么 | 工具 | 是否需要走时间 |
+|---|---|---|
+| 开局有哪些兵力，原有任务区和航线怎么画的 | `cmo_scenario_file_get` | 不需要。读取指定文件保存时的玩家方 |
+| 这一刻我方是谁，有哪些任务、接触和单位 | `cmo_situation_get` | 需要。一次轮询取得同一时刻的概览 |
+| 想定结束时的战损、消耗和得分 | `cmo_scenario_end_report_get` | 不需要。读取已记录的终局快照 |
+
+离线读档不会获取未保存的修改，也不往想定里写数据。[快速上手](docs/quickstart.md)有命令示例。
+要把草案落实到游戏中，先核对玩家方、相关对象 ID、任务区和现有分配。
+
 ## 大型想定的态势读取
 
-开局或阶段性重评估时，Agent 默认按下面的顺序读取己方兵力：
+先用 `cmo_situation_get` 抓一份概览。默认每类最多 25 项；`truncated` 表示只读到一部分，
+`unavailable` 表示没读到，不能当作数量为零。要清点全部兵力时再继续：
 
 1. `cmo_unit_catalog` 快速建立 GUID、名称和单位类型目录；
 2. `cmo_unit_overview` 分页读取 CMO 自己生成的原生概览，先看编成、位置和粗略状态；
@@ -203,6 +221,16 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 旧的 `cmo_unit_list` 仍为兼容保留，但不会再作为大型想定战前评估的默认入口。Lua-backed 读取按顺序
 执行，不并发堆叠；如果某次读取卡住或超时，Agent 会先检查 CMO 是否暂停，再决定使用已有快照、短暂
 释放时间刷新，或修复轮询，而不是原样重试。
+
+## 任务编排
+
+例如，先让两支任务保持未激活，设好 H/L 时间，让 B 等 A 完成后再开始，然后把同一批飞机的
+任务顺序设成 A → B。Agent 能读回任务的前置条件和每架飞机的任务队列。实际何时起飞、
+能否按时接班，仍要看游戏里的战备和执行情况。
+
+生成飞行计划时，CMO 有时会记住起飞时间或 TOT，却没有生成新 flight。工具会返回
+`no_new_flights` 和实际时间。已有航线默认保留，局部修改按航点 ID 和序号操作。**重新生成可能清空
+旧航线**，只有明确要整体替换时才传入全部现有 flight ID。如果返回 `flights_removed`，请停下来检查。
 
 ## 写操作与暂停
 
@@ -273,10 +301,9 @@ CMO 不需要预先切到前台。时间控制使用语义 Windows UI Automation
 加分或损失变更已经全部完成。结束原因没有证据时保持 unknown/null，旧的战损读取或暂停状态也不能
 替代结束证明。若没有匹配记录，工具明确返回 unavailable，不把开局文件或预结束缓存充作最终报告。
 
-Build 1868 实测中，自然到时会先显示 **Scenario End** 通知，点 **OK** 后才执行结束记录事件。
-如果通知还开着、报告暂不可用，先请玩家确认这条结束通知，再读取报告；不要恢复时间或反复重试。
-插件不会自动关闭弹窗。
-需要精确最终评价时，应与 CMO 的 Player Evaluation 核对，并注明证据边界。
+Build 1900.27 上，自然到时和事件结束都要先点 **Scenario End → OK**，记录才会出现。
+如果提示还开着，先确认提示，再读取一次报告；插件不会自动关闭弹窗，也不需要重新握手或恢复时间。
+有额外终局计分时，请同时检查 **Player Evaluation → Scoring Log**。
 
 ## 推演、想定制作与测试
 
@@ -295,7 +322,8 @@ Skill 会根据工作内容采用不同的信息范围：
 
 ```text
 Agent  ── stdio / MCP ──>  cmo-bridge  ── 本机文件桥 ──>  CMO Lua 事件
-                                  └── 只读 ──>  CMO 原生 Logs
+                                  ├── 只读 ──>  指定的 .scen / .save
+                                  └── 只读 ──>  CMO 原生 Logs 和终局快照
 ```
 
 - **MCP Server** 提供有类型的 `cmo_*` 工具，负责主机准备、诊断、时间控制、原生消息日志、持久写队列以及读取和修改 CMO 状态；
@@ -313,6 +341,7 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 - [快速上手](docs/quickstart.md)
 - [安装、升级与卸载](docs/installation.md)
 - [各 Agent 框架配置](docs/frameworks/README.md)
+- [0.9.0 实机验证](docs/validation-0.9.0.md)
 - [变更记录](CHANGELOG.md)
 - [安全说明](SECURITY.md)
 - [参与贡献](CONTRIBUTING.md)
@@ -320,8 +349,8 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 
 ## 项目状态
 
-- 当前版本：[`v0.8.0 Preview`](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.8.0)
-- 已验证环境：Windows 10/11、CMO Build 1868
+- 当前版本：[`v0.9.0 Preview`](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.9.0)
+- 已验证环境：Windows；0.9.0 新功能在 CMO Build 1900.27 测试，历史版本也测试过 Build 1868
 - Python：3.12，由 `uv` 隔离管理
 - 许可证：[MIT](LICENSE)
 

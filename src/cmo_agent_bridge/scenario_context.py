@@ -12,7 +12,11 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from importlib.resources import as_file, files
 from pathlib import Path, PureWindowsPath
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from cmo_agent_bridge.errors import BridgeError, ErrorCode
 
 
 _LOADDOC_PATTERN = re.compile(r"\[LOADDOC\](.*?)\[/LOADDOC\]", re.IGNORECASE | re.DOTALL)
@@ -64,6 +68,99 @@ class ScenarioScoring:
     major_victory: int
 
 
+SavedSection = Literal["all", "overview", "units", "points", "missions"]
+
+
+class SavedFileQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    section: SavedSection = "all"
+    offset: int = Field(default=0, ge=0, le=2_147_483_647)
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+class SavedPoint(BaseModel):
+    guid: str
+    name: str
+    latitude: float | None
+    longitude: float | None
+
+
+class SavedUnit(SavedPoint):
+    kind: str
+    dbid: str
+    mission_guid: str
+    allow_multi_mission: bool | None = None
+    mission_queue: list[str] | None = None
+
+
+class SavedPath(BaseModel):
+    kind: str
+    points: list[SavedPoint]
+
+
+class SavedFlight(BaseModel):
+    guid: str
+    callsign: str
+    waypoints: list[SavedPoint]
+
+
+class SavedOperation(BaseModel):
+    h_hour: str | None
+    l_hour: str | None
+    h_hour_mission_guid: str
+    l_hour_mission_guid: str
+    relative: bool | None
+
+
+class SavedMission(BaseModel):
+    guid: str
+    name: str
+    kind: str
+    paths: list[SavedPath]
+    operation_name: str | None = None
+    priority_weight: int | None = None
+    after_mission_guids: list[str] | None = None
+    prerequisites_enabled: bool | None = None
+    start_offset_seconds: int | None = None
+    start_time_enabled: bool | None = None
+    complete_after_seconds: int | None = None
+    completion_enabled: bool | None = None
+    use_flight_plan: bool | None = None
+    flights: list[SavedFlight] = Field(default_factory=list[SavedFlight])
+
+
+class SavedData(BaseModel):
+    scenario_guid: str
+    title: str
+    saved_time: str | None
+    start_time: str | None
+    duration_seconds: float | None
+    database: str
+    unit_count: int
+    point_count: int
+    mission_count: int
+    units: list[SavedUnit]
+    points: list[SavedPoint]
+    missions: list[SavedMission]
+    operation: SavedOperation | None = None
+
+
+class SavedScenarioResult(SavedData):
+    source: Literal["saved_file"] = "saved_file"
+    live_scenario_identity_verified: Literal[False] = False
+    scenario_file: str
+    saved_snapshot: Literal[True] = True
+    player_side_guid: str
+    player_side_name: str
+    scenario_description: str | None
+    side_briefing: str | None
+    scoring_thresholds: ScenarioScoring | None
+    description_truncated: bool
+    briefing_truncated: bool
+    page: SavedFileQuery
+    warnings: list[str]
+
+
 @dataclass(frozen=True, slots=True)
 class ScenarioContext:
     available: bool
@@ -76,6 +173,7 @@ class ScenarioContext:
     briefing_truncated: bool
     warnings: tuple[str, ...]
     unavailable_reason: str | None
+    snapshot: SavedData | None = None
 
     @classmethod
     def unavailable(cls, *, player_side_guid: str, reason: str) -> ScenarioContext:
@@ -335,6 +433,43 @@ class ScenarioContextReader:
         self._max_text_characters = max_text_characters
         self._max_document_bytes = max_document_bytes
 
+    async def read_file(
+        self, *, game_root: Path, scenario_path: Path, page: SavedFileQuery
+    ) -> SavedScenarioResult:
+        if not scenario_path.is_absolute() or scenario_path.suffix.lower() not in {
+            ".scen",
+            ".save",
+        }:
+            raise BridgeError(ErrorCode.INVALID_ARGUMENT, "Supply an absolute .scen or .save path")
+        if not scenario_path.is_file():
+            raise BridgeError(ErrorCode.INVALID_ARGUMENT, "The requested scenario file is missing")
+        context = await self.read(
+            game_root=game_root,
+            file_name_path=str(scenario_path),
+            file_name=scenario_path.name,
+            player_side_guid="",
+            saved_page=page,
+        )
+        if not context.available or context.snapshot is None or not context.player_side_guid:
+            raise BridgeError(
+                ErrorCode.INVALID_ARGUMENT,
+                context.unavailable_reason or "No unique saved player side",
+            )
+        include_text = page.section in ("overview", "all") and page.offset == 0
+        return SavedScenarioResult(
+            **context.snapshot.model_dump(),
+            scenario_file=str(scenario_path),
+            player_side_guid=context.player_side_guid,
+            player_side_name=context.player_side_name or "",
+            scenario_description=context.scenario_description if include_text else None,
+            side_briefing=context.side_briefing if include_text else None,
+            scoring_thresholds=context.scoring,
+            description_truncated=context.description_truncated,
+            briefing_truncated=context.briefing_truncated,
+            page=page,
+            warnings=list(context.warnings),
+        )
+
     async def read(
         self,
         *,
@@ -342,9 +477,10 @@ class ScenarioContextReader:
         file_name_path: str,
         file_name: str,
         player_side_guid: str,
+        saved_page: SavedFileQuery | None = None,
     ) -> ScenarioContext:
         guid = player_side_guid.strip()
-        if not guid:
+        if not guid and saved_page is None:
             return ScenarioContext.unavailable(
                 player_side_guid=guid,
                 reason="CMO did not report the live player side GUID",
@@ -374,6 +510,19 @@ class ScenarioContextReader:
             )
 
         script = files("cmo_agent_bridge.host_assets").joinpath("scenario_context_reader.ps1")
+        selector = (
+            ("-PlayerSideGuid", guid)
+            if saved_page is None
+            else (
+                "-SavedSnapshot",
+                "-Section",
+                saved_page.section,
+                "-Offset",
+                str(saved_page.offset),
+                "-Limit",
+                str(saved_page.limit),
+            )
+        )
         try:
             with as_file(script) as script_path:
                 process = await self._runner(
@@ -390,8 +539,7 @@ class ScenarioContextReader:
                         str(root),
                         "-ScenarioPath",
                         str(scenario_path),
-                        "-PlayerSideGuid",
-                        guid,
+                        *selector,
                     ),
                     cwd=root,
                     timeout_seconds=self._timeout_seconds,
@@ -425,6 +573,10 @@ class ScenarioContextReader:
             return ScenarioContext.unavailable(player_side_guid=guid, reason=reason)
 
         try:
+            snapshot = None
+            if saved_page is not None:
+                guid = _required_string(payload, "player_side_guid")
+                snapshot = SavedData.model_validate(payload["snapshot"])
             raw_description = _required_string(payload, "scenario_description")
             raw_briefing = _required_string(payload, "side_briefing")
             side_name = _required_string(payload, "player_side_name")
@@ -439,7 +591,7 @@ class ScenarioContextReader:
                 minor_victory=_required_integer(scoring_values, "minor_victory"),
                 major_victory=_required_integer(scoring_values, "major_victory"),
             )
-        except (KeyError, TypeError) as error:
+        except (KeyError, TypeError, ValueError) as error:
             return ScenarioContext.unavailable(
                 player_side_guid=guid,
                 reason=f"the scenario reader returned an invalid payload: {error}",
@@ -472,6 +624,7 @@ class ScenarioContextReader:
             briefing_truncated=briefing_truncated,
             warnings=description_warnings + briefing_warnings,
             unavailable_reason=None,
+            snapshot=snapshot,
         )
 
 

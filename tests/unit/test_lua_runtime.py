@@ -738,7 +738,7 @@ def _invocation(
 ) -> ResolvedInvocation:
     if operation == "bridge.status":
         trusted = {"activation_candidate": activation_id}
-    elif operation in {"unit.delete", "mission.delete"}:
+    elif operation in {"unit.delete", "mission.delete", "editor_object.delete"}:
         trusted = {"confirmation_proof": "f" * 64}
     else:
         trusted = None
@@ -784,6 +784,8 @@ def _run_lua(
     extra_mission_class: str | None = None,
     special_action_execute_effect: str = "none",
     side_losses_mode: str = "normal",
+    fixture_script: str = "",
+    build_text: str = "Command: Modern Operations Build 1868.4",
 ) -> _LuaRun:
     assert not (export_failures_before_success and zero_export_results_before_success)
     assert target_api_return_mode in {
@@ -840,6 +842,14 @@ def _run_lua(
 
     lua = LuaRuntime(unpack_returned_tuples=True)
     globals_ = cast(Any, lua.globals())
+    if not status_bootstrap:
+        globals_.CMO_AGENT_BRIDGE_END_BINDING = lua.table_from(
+            dict(
+                lineage_id=str(LINEAGE_ID),
+                activation_id=str(activation_id),
+                runtime_tag=snapshot.runtime_tag,
+            )
+        )
     scenario = _scenario(lua, player_side=player_side)
     fixture = _cmo_fixture(lua)
     blue_side = fixture.sides[2]
@@ -2516,7 +2526,7 @@ def _run_lua(
     globals_.VP_GetScenario = lambda: scenario
     globals_.VP_SetTimeCompression = set_time_compression
     globals_.VP_GetSides = get_sides
-    globals_.GetBuildNumber = lambda: "Command: Modern Operations Build 1868.4"
+    globals_.GetBuildNumber = lambda: build_text
     globals_.ScenEdit_CurrentTime = lambda: 1_768_478_400
     globals_.ScenEdit_GetUnit = get_unit
     globals_.ScenEdit_GetContacts = get_contacts
@@ -2601,6 +2611,8 @@ def _run_lua(
         return 1
 
     globals_.ScenEdit_ExportInst = export_inst
+    if fixture_script:
+        lua.execute(fixture_script)
     globals_.CMO_AGENT_BRIDGE_DELIVERY = lua.table_from(
         {
             "request_id": str(request_id),
@@ -2680,6 +2692,345 @@ def test_lua_status_round_trip_uses_official_string_build_shape() -> None:
     assert result["lineage_id"] == str(LINEAGE_ID)
     assert run.export_side == "SIDE-BLUE"
     assert run.export_units == ("UNIT-BLUE-1",)
+
+
+def test_status_prefers_build_to_product_version() -> None:
+    raw = "Command: Modern Operations v1.10 - Build 1900.27"
+    result = cast(dict[str, Any], _run_lua("bridge.status", {}, build_text=raw).result)
+    assert result["build"] == 1900
+    assert result["build_text"] == raw
+
+
+@pytest.mark.parametrize(
+    ("operation", "arguments", "write"),
+    [
+        ("unit.set", {"unit_guid": "UNIT-BLUE-1", "name": "Never written"}, True),
+        (
+            "lua.call",
+            {
+                "function": "ScenEdit_SetWeather",
+                "arguments": {
+                    "temperature_c": 12.0,
+                    "rainfall": 1.5,
+                    "undercloud_fraction": 0.2,
+                    "sea_state": 3,
+                },
+            },
+            True,
+        ),
+        ("lua.call", {"function": "ScenEdit_GetWeather", "arguments": {}}, False),
+        ("scenario.get", {}, False),
+    ],
+)
+@pytest.mark.parametrize("other_file", [True, False])
+def test_reload_rejects_stale_requests_before_the_write_barrier(
+    operation: str,
+    arguments: dict[str, object],
+    write: bool,
+    other_file: bool,
+) -> None:
+    script = "CMO_AGENT_BRIDGE_END_BINDING=nil"
+    if other_file:
+        script += """
+        local sc=VP_GetScenario()
+        sc.guid='11111111-1234-4111-8111-111111111111'
+        """
+    run = _run_lua(operation, arguments, fixture_script=script, expect_ok=False)
+    result = cast(dict[str, Any], run.result)
+    assert result["code"] == ("SCENARIO_CHANGED" if other_file else "ACTIVATION_MISMATCH")
+    evidence = result.get("mutation_not_started")
+    assert (evidence is not None) == write
+    if evidence:
+        assert evidence["operation"] == operation
+        assert evidence["execute_started"] is False
+    assert not run.set_unit_calls and not run.api_calls["set_weather"]
+
+
+def test_situation_uses_one_player_and_bounded_lists() -> None:
+    run = _run_lua("situation.get", {"page_size": 1})
+    result = cast(dict[str, Any], run.result)
+    assert result["player"]["guid"] == result["scenario"]["player_side_guid"] == "SIDE-BLUE"
+    assert result["scenario"]["current_time_seconds"] == 1_768_478_400
+    assert result["units"] and len(result["units"]) == 1
+    assert result["unavailable"] == []
+    assert "units" in result["truncated"]
+
+
+def test_ensure_installs_and_verifies_one_inactive_event_before_enabling_it() -> None:
+    run = _run_lua("end_capture.ensure", {})
+    result = cast(dict[str, Any], run.result)
+    assert result["status"] == "created" and result["verified"]
+    assert len(run.api_calls["set_event"]) == 2
+    assert len(run.api_calls["set_event_action"]) == 1
+    assert len(run.api_calls["set_event_trigger"]) == 1
+
+
+_NESTED_END = """
+local e={guid="evt-A", description="Manual", isActive=true, IsRepeatable="False",
+    Probability="100", conditions={}, triggers={{ScenEnded={ID="t-A", Description="Stop"}}},
+    actions={{type="LuaScript", LuaScript={ID="a-A",Description="Capture",
+        ScriptText=[[ return ScenEdit_RunScript("CMOAgentBridge/on_scenario_ended.lua"); ]]}}}}
+local events={e}
+function ScenEdit_GetEvents(mode) assert(mode==0); return events end
+"""
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ("", "existing"),
+        ("e.isActive=false", "conflict"),
+        ("e.conditions={{}}", "conflict"),
+        ("events[2]=e", "conflict"),
+        ("e.Probability=99", "conflict"),
+        (
+            "e.actions[1].LuaScript.ScriptText='print(1)'; e.description='CAB End Capture'",
+            "conflict",
+        ),
+        ("events=nil", "unavailable"),
+    ],
+)
+def test_end_hook_recognizes_retail_nested_components_without_writes(
+    change: str, expected: str
+) -> None:
+    run = _run_lua("end_capture.ensure", {}, fixture_script=_NESTED_END + change)
+    result = cast(dict[str, Any], run.result)
+    assert result["status"] == expected
+    assert result["verified"] == (expected == "existing")
+    assert not run.api_calls["set_event"]
+
+
+@pytest.mark.parametrize(
+    ("function", "selector"),
+    [
+        ("ScenEdit_SetTrigger", "t-A"),
+        ("ScenEdit_SetAction", "a-A"),
+        ("ScenEdit_SetAction", "Capture"),
+    ],
+)
+def test_manual_end_hook_is_managed_by_nested_id_or_description(
+    function: str, selector: str
+) -> None:
+    run = _run_lua(
+        "lua.call",
+        {
+            "function": function,
+            "arguments": {
+                "mode": "remove",
+                "component_id_or_name": selector,
+                "parameters_json": "{}",
+            },
+        },
+        fixture_script=_NESTED_END,
+        expect_ok=False,
+    )
+    error = cast(dict[str, Any], run.result)
+    assert "bridge-managed" in error["details"]["reason"]
+    assert error["mutation_not_started"]["execute_started"] is False
+
+
+_PLANNER = """
+local a={guid="A",name="First",MissionStartTrigger_MissionCompleted={}}
+local b={guid="B",name="Next",MissionStartTrigger_MissionCompleted={"A"}}
+local all={A=a,B=b}
+function ScenEdit_GetMission(side,id) return all[id] end
+function ScenEdit_GetMissions(side) return {a,b} end
+"""
+
+
+def test_planner_records_typed_clock_dependencies_and_queue_order() -> None:
+    script = (
+        _PLANNER
+        + """
+    local unit={guid="U",side="Blue",AllowMultiMission=false}
+    function ScenEdit_GetUnit(selector) return unit end
+    """
+    )
+    changed = _run_lua(
+        "mission.planner.set",
+        {
+            "side_guid": "SIDE-BLUE",
+            "mission_guid": "B",
+            "after_mission_guids": ["A"],
+            "start_offset_seconds": -120,
+            "start_time_enabled": False,
+            "prerequisites_operator": "and",
+            "prerequisites_enabled": True,
+            "complete_after_seconds": 90,
+            "phase": "on_hold",
+        },
+        fixture_script=script,
+    )
+    result = cast(dict[str, Any], changed.result)
+    assert result["verified"] and result["mission"]["start_offset_seconds"] == -120
+    assert result["mission"]["start_time_enabled"] is False
+    for queue in (["B", "A"], []):
+        queued = _run_lua(
+            "unit.mission_queue.set",
+            {"unit_guid": "U", "mission_guids": queue},
+            fixture_script=script,
+        )
+        item = cast(dict[str, Any], queued.result)
+        assert item["verified"] and item["unit"]["mission_guids"] == queue
+
+
+@pytest.mark.parametrize(("parent", "message"), [("B", "Circular"), ("Z", "Mission not found")])
+def test_planner_checks_dependencies_before_applying_any_change(parent: str, message: str) -> None:
+    run = _run_lua(
+        "mission.planner.set",
+        {
+            "side_guid": "SIDE-BLUE",
+            "mission_guid": "A",
+            "priority_weight": 4,
+            "after_mission_guids": [parent],
+        },
+        fixture_script=_PLANNER,
+        expect_ok=False,
+    )
+    error = cast(dict[str, Any], run.result)
+    assert message in error["details"]["reason"]
+    assert not error["mutation_not_started"]["execute_started"]
+
+
+_FLIGHT = (
+    _PLANNER
+    + """
+local f={guid="F",course={{guid="P"},{guid="Q"},{guid="R"}}}
+a.flightlist={f}
+function f:insertWaypoint(i,point)
+    assert(i==1)
+    point.guid="NEW"
+    table.insert(self.course,i+1,point)
+end
+function f:deleteWaypoint(i) assert(i==1); table.remove(self.course,i+1) end
+function f:refreshWaypoints() return true end
+"""
+)
+
+
+@pytest.mark.parametrize(("action", "count"), [("insert_before", 4), ("delete", 2), ("refresh", 3)])
+def test_waypoint_wrapper_uses_zero_based_methods_and_one_based_course(
+    action: str, count: int
+) -> None:
+    args: dict[str, object] = dict(
+        side_guid="SIDE-BLUE", mission_guid="A", flight_guid="F", action=action
+    )
+    if action != "refresh":
+        args.update(index=2, waypoint_guid="Q")
+    if action == "insert_before":
+        args.update(latitude=2.2, longitude=1.3, name="Waypoint")
+    run = _run_lua("mission.flight_waypoint.edit", args, fixture_script=_FLIGHT)
+    result = cast(dict[str, Any], run.result)
+    assert result["previous_count"] == 3 and result["current_count"] == count
+    assert result["verified"] == (action != "refresh")
+    assert result["status"] == ("accepted" if action == "refresh" else "verified")
+
+
+def test_waypoint_index_cannot_delete_a_different_point_after_a_refresh() -> None:
+    run = _run_lua(
+        "mission.flight_waypoint.edit",
+        dict(
+            side_guid="SIDE-BLUE",
+            mission_guid="A",
+            flight_guid="F",
+            action="delete",
+            index=2,
+            waypoint_guid="P",
+        ),
+        fixture_script=_FLIGHT,
+        expect_ok=False,
+    )
+    error = cast(dict[str, Any], run.result)
+    assert "identity changed" in error["details"]["reason"]
+    assert not error["mutation_not_started"]["execute_started"]
+
+
+_RETAIL_STATION = """
+local u={guid="U",group={guid="G"}}
+function ScenEdit_GetUnit(args) return u end
+function ScenEdit_GetFormation(args)
+    assert(args.guid=="G")
+    return {lead="L", spacing_unit=0, spacing=0,
+        {bearing=90,type="Rotating",distance=6,guid="U",sprint="False"}}
+end
+setmetatable(u,{__newindex=function(t,k,v)
+    if k=="formation" then
+        v.bearing=BEARING;v.distance=2.995894
+    end
+    rawset(t,k,v)
+end})
+"""
+
+
+@pytest.mark.parametrize(
+    ("requested", "actual", "verified"),
+    [
+        (105, 105.095771, True),
+        (105, 106, False),
+        (360, 0.02, True),
+        (0, 359.98, True),
+        (315, -44.80905, True),
+    ],
+)
+def test_station_readback_compares_wrapped_bearings_and_geographic_roundoff(
+    requested: int,
+    actual: float,
+    verified: bool,
+) -> None:
+    run = _run_lua(
+        "formation.set",
+        dict(
+            unit_guid="U",
+            bearing_type="fixed",
+            bearing_deg=requested,
+            distance_nm=3,
+            sprint_drift=False,
+        ),
+        fixture_script=_RETAIL_STATION.replace("BEARING", str(actual)),
+    )
+    result = cast(dict[str, Any], run.result)
+    assert result["verified"] is verified
+    assert result["unit"]["formation"]["bearing_deg"] == pytest.approx(actual % 360)
+
+
+def test_formation_rejects_lead_and_exposes_only_actual_stations() -> None:
+    script = _RETAIL_STATION.replace("BEARING", "90").replace('lead="L"', 'lead="U"')
+    state = _run_lua("formation.get", dict(unit_guid="G"), fixture_script=script)
+    result = cast(dict[str, Any], state.result)
+    assert result["lead_guid"] == "U" and len(result["members"]) == 1
+    assert result["members"][0]["sprint_drift"] is False
+    run = _run_lua(
+        "formation.set",
+        dict(unit_guid="U", bearing_type="fixed", bearing_deg=90, distance_nm=3),
+        fixture_script=script,
+        expect_ok=False,
+    )
+    assert "leader" in str(run.result)
+
+
+@pytest.mark.parametrize(
+    ("mode", "move", "verified"),
+    [("assign_base", False, True), ("move_to_host", False, False), ("move_to_host", True, True)],
+)
+def test_assign_base_is_not_proof_of_physical_hosting(
+    mode: str, move: bool, verified: bool
+) -> None:
+    script = """
+    local units={U={guid="U",side="Blue"}, B={guid="B",side="Blue",hostedUnits={}}}
+    function ScenEdit_GetUnit(args) return units[args.guid] end
+    function ScenEdit_HostUnitToParent(args)
+        assert(args.HostedUnitNameOrID=="U")
+        units.U.base={guid=args.SelectedBaseNameOrID or args.SelectedHostNameOrID}
+        if MOVE and args.SelectedHostNameOrID=="B" then units.B.hostedUnits={{guid="U"}} end
+        return true
+    end
+    """
+    run = _run_lua(
+        "unit.host",
+        dict(unit_guid="U", parent_guid="B", mode=mode),
+        fixture_script=script.replace("MOVE", "true" if move else "false"),
+    )
+    assert cast(dict[str, Any], run.result)["verified"] is verified
 
 
 def test_lua_scenario_get_round_trip_maps_scenario_wrapper() -> None:
@@ -4716,6 +5067,64 @@ def test_lua_unit_unassign_mission_uses_unassign_and_verifies_empty_assignment()
     }
 
 
+_EDITOR_TARGETS = """
+local sides=VP_GetSides()
+local blue=sides[2]
+blue.rps={{guid="P",name="Point"}}
+blue.standardzones={{guid="Z",description="Range"}}
+function blue:getstandardzone(guid)
+    if guid=="Z" then return self.standardzones[1] end
+end
+function ScenEdit_DeleteReferencePoint(args)
+    assert(args.side=="SIDE-BLUE" and args.guid=="P")
+    blue.rps={}
+    return true
+end
+function ScenEdit_RemoveZone(side,kind,descriptor)
+    assert(side=="SIDE-BLUE" and kind==-925 and descriptor.description=="Range")
+    blue.standardzones={}
+    return true
+end
+"""
+
+
+@pytest.mark.parametrize(
+    ("kind", "target", "name"),
+    [
+        ("reference_point", "P", "Point"),
+        ("standard_zone", "Z", "Range"),
+    ],
+)
+def test_editor_delete_reports_only_the_verified_target(kind: str, target: str, name: str) -> None:
+    run = _run_lua(
+        "editor_object.delete",
+        {"side_guid": "SIDE-BLUE", "target_guid": target, "object_kind": kind},
+        fixture_script=_EDITOR_TARGETS,
+    )
+    assert run.result == {"object_kind": kind, "deleted_name": name, "deleted_guid": target}
+
+
+def test_editor_delete_rejects_player_before_claim_and_flags_residual_after_claim() -> None:
+    refused = _run_lua(
+        "editor_object.delete",
+        dict(side_guid="SIDE-BLUE", target_guid="SIDE-BLUE", object_kind="side"),
+        fixture_script=_EDITOR_TARGETS,
+        expect_ok=False,
+    )
+    error = cast(dict[str, Any], refused.result)
+    assert not error["mutation_not_started"]["execute_started"]
+    assert "player side" in error["details"]["reason"]
+    unchanged = _run_lua(
+        "editor_object.delete",
+        dict(side_guid="SIDE-BLUE", target_guid="P", object_kind="reference_point"),
+        fixture_script=_EDITOR_TARGETS + "function ScenEdit_DeleteReferencePoint() return true end",
+        expect_ok=False,
+    )
+    error = cast(dict[str, Any], unchanged.result)
+    assert not error.get("mutation_not_started")
+    assert "Target still present" in error["details"]["reason"]
+
+
 def test_lua_unit_delete_removes_exact_guid_and_returns_deleted_identity() -> None:
     run = _run_lua("unit.delete", {"unit_guid": "UNIT-BLUE-0"})
 
@@ -5167,12 +5576,71 @@ def test_lua_mission_flight_plan_create_uses_tot_and_returns_generated_course() 
         ),
     )
     assert result["created_flight_guids"] == ["FLIGHT-1"]
+    assert result["verified"] is True
     assert result["time_on_target"] == "12:30:00"
     flights = cast(list[dict[str, JsonValue]], result["flights"])
     assert flights[0]["guid"] == "FLIGHT-1"
     waypoints = cast(list[dict[str, JsonValue]], flights[0]["waypoints"])
     assert waypoints[0]["name"] == "Ingress"
     assert waypoints[0]["desired_altitude_m"] == 9000.0
+
+
+_REBUILD = """
+local m=ScenEdit_GetMission("SIDE-BLUE","MISSION-BLUE-1")
+m.flightlist={{guid="OLD",name="Tiger14",course={}}}
+function ScenEdit_CreateMissionFlightPlan(side,guid,args)
+    m.flightlist={}
+    m.TakeOffTime=args.TAKEOFFDATE .. ' ' .. args.TAKEOFFTIME
+    return nil
+end
+"""
+
+
+@pytest.mark.parametrize("ids", [None, ["OTHER"], ["OLD", "EXTRA"], ["OLD"]])
+def test_destructive_regeneration_is_opt_in_and_reports_lost_flights(ids: list[str] | None) -> None:
+    args: dict[str, object] = dict(
+        side_guid="SIDE-BLUE",
+        mission_guid="MISSION-BLUE-1",
+        takeoff_date="2023/01/16",
+        takeoff_time="12:15:00",
+        replace_flight_guids=ids,
+    )
+    allowed = ids == ["OLD"]
+    run = _run_lua("mission.flight_plan.create", args, fixture_script=_REBUILD, expect_ok=allowed)
+    result = cast(dict[str, Any], run.result)
+    if not allowed:
+        assert not result["mutation_not_started"]["execute_started"]
+        assert "flight" in result["details"]["reason"].lower()
+    else:
+        assert result["status"] == "flights_removed" and not result["verified"]
+        assert result["created_flight_guids"] == [] and result["removed_flight_guids"] == ["OLD"]
+        assert result["takeoff_time"] == "2023/01/16 12:15:00"
+
+
+@pytest.mark.parametrize("store_schedule", [True, False])
+def test_create_flight_plan_nil_does_not_hide_readable_state(store_schedule: bool) -> None:
+    run = _run_lua(
+        "mission.flight_plan.create",
+        {
+            "side_guid": "SIDE-BLUE",
+            "mission_guid": "MISSION-BLUE-1",
+            "takeoff_date": "2026/05/22",
+            "takeoff_time": "18:30:00",
+        },
+        fixture_script="""
+        function ScenEdit_CreateMissionFlightPlan(side, guid, args)
+            local m=ScenEdit_GetMission(side,guid)
+            if STORE then m.TakeOffTime=args.TAKEOFFDATE .. ' ' .. args.TAKEOFFTIME end
+            return nil
+        end
+        """.replace("STORE", "true" if store_schedule else "false"),
+    )
+    result = cast(dict[str, JsonValue], run.result)
+    assert result["verified"] is False
+    assert result["status"] == "no_new_flights"
+    assert result["created_flight_guids"] == []
+    if store_schedule:
+        assert result["takeoff_time"] == "2026/05/22 18:30:00"
 
 
 def test_lua_mission_flight_plan_create_rejects_missing_mission_before_mutation() -> None:

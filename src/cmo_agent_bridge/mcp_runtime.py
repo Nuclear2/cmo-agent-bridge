@@ -61,6 +61,8 @@ from cmo_agent_bridge.scenario_end_report import (
     read_scenario_end_report,
 )
 from cmo_agent_bridge.scenario_context import (
+    SavedFileQuery,
+    SavedScenarioResult,
     ScenarioContext,
     ScenarioContextReader,
     ScenarioContextReaderPort,
@@ -1157,6 +1159,22 @@ class McpRuntimeManager:
                     elapsed_seconds=time.monotonic() - started_at,
                 )
         raise RuntimeError("UI coordination lock unexpectedly suppressed simulation pulse")
+
+    async def scenario_file_get(
+        self, scenario_path: str, page: SavedFileQuery, *, game_root: str | None = None
+    ) -> SavedScenarioResult:
+        # Deliberately independent of _ensure_runtime, worker, UI, and live session state.
+        root = Path(game_root) if game_root else self._game_root
+        if root is None:
+            root = BridgeConfigStore(local_app_data=self._local_app_data).load().game_root
+        if root is None or not root.is_absolute() or not (root / "Command.exe").is_file():
+            raise BridgeError(
+                ErrorCode.GAME_ROOT_INVALID,
+                "Supply the absolute path of the installed CMO game_root",
+            )
+        return await ScenarioContextReader().read_file(
+            game_root=root, scenario_path=Path(scenario_path), page=page
+        )
 
     async def scenario_context_get(self) -> ScenarioContextResult:
         runtime = await self._ensure_runtime()

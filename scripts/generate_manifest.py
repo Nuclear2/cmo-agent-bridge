@@ -95,6 +95,47 @@ VALID_ARGUMENTS: dict[str, dict[str, object]] = {
     "bridge.status": {},
     "bridge.reconcile": {},
     "scenario.get": {},
+    "situation.get": {},
+    "end_capture.ensure": {},
+    "operation.get": {"side_guid": "SIDE-1"},
+    "operation.set": {"side_guid": "SIDE-1", "h_hour": "2026/05/22 18:00:00"},
+    "mission.planner.set": {
+        "side_guid": "SIDE-1",
+        "mission_guid": "M-2",
+        "after_mission_guids": ["M-1"],
+        "prerequisites_enabled": True,
+    },
+    "unit.mission_queue.get": {"unit_guid": "UNIT-1"},
+    "unit.mission_queue.set": {"unit_guid": "UNIT-1", "mission_guids": ["M-1", "M-2"]},
+    "editor.fields.get": {"target": "scenario"},
+    "zone.list": {"side_guid": "SIDE-1", "kind": "standard"},
+    "zone.add": {
+        "side_guid": "SIDE-1",
+        "name": "Sample",
+        "kind": "standard",
+        "vertices": [
+            {"name": "A", "latitude": 1, "longitude": 1},
+            {"name": "B", "latitude": 2, "longitude": 2},
+            {"name": "C", "latitude": 1, "longitude": 2},
+        ],
+    },
+    "zone.update": {"side_guid": "SIDE-1", "zone_guid": "Z", "kind": "standard", "active": True},
+    "unit.editor.get": {"unit_guid": "U"},
+    "unit.initial.set": {"unit_guid": "U", "heading": 180},
+    "unit.host": {"unit_guid": "U", "parent_guid": "B", "mode": "assign_base"},
+    "formation.get": {"unit_guid": "G"},
+    "formation.set": {
+        "unit_guid": "U",
+        "bearing_deg": 90,
+        "bearing_type": "rotating",
+        "distance_nm": 1,
+    },
+    "mission.flight_waypoint.edit": {
+        "side_guid": "S",
+        "mission_guid": "M",
+        "flight_guid": "F",
+        "action": "refresh",
+    },
     "side.list": {},
     "side.losses.get": {"side_guid": "SIDE-1"},
     "reference_point.list": {"side_guid": "SIDE-1"},
@@ -249,6 +290,16 @@ VALID_ARGUMENTS: dict[str, dict[str, object]] = {
     "special_action.list": {},
     "special_action.execute": {"side_guid": "SIDE-1", "action_guid": "ACTION-1"},
     "unit.delete": {"unit_guid": "UNIT-1"},
+    "editor_object.get": {
+        "side_guid": "S1",
+        "target_guid": "RP1",
+        "object_kind": "reference_point",
+    },
+    "editor_object.delete": {
+        "side_guid": "S1",
+        "target_guid": "RP1",
+        "object_kind": "reference_point",
+    },
     "mission.delete": {"side_guid": "SIDE-1", "mission_guid": "MISSION-1"},
     "lua.call": {"function": "ScenEdit_GetScore", "arguments": {"side": "Blue"}},
     "compat.probe.step": {"step": "observational"},
@@ -261,6 +312,7 @@ VALID_ARGUMENTS: dict[str, dict[str, object]] = {
 VALID_TRUSTED_ENRICHMENT: dict[str, dict[str, object]] = {
     "bridge.status": {"activation_candidate": "00000000-0000-0000-0000-000000000001"},
     "unit.delete": {"confirmation_proof": "a" * 64},
+    "editor_object.delete": {"confirmation_proof": "a" * 64},
     "mission.delete": {"confirmation_proof": "a" * 64},
 }
 
@@ -536,6 +588,7 @@ ADDITIONAL_VALID_ARGUMENTS: dict[str, list[dict[str, object]]] = {
             "mission_guid": "MISSION-1",
             "takeoff_date": "2026/07/16",
             "takeoff_time": "10:00:00",
+            "replace_flight_guids": ["EXISTING-FLIGHT-1"],
         }
     ],
     "doctrine.set": [
@@ -1121,6 +1174,12 @@ INVALID_INVOCATIONS: dict[str, list[tuple[str | None, dict[str, object]]]] = {
         )
     ],
     "unit.delete": [("trusted_confirmation", {"unit_guid": "UNIT-1"})],
+    "editor_object.delete": [
+        (
+            "trusted_confirmation",
+            {"side_guid": "S1", "target_guid": "RP1", "object_kind": "reference_point"},
+        )
+    ],
     "mission.delete": [
         ("trusted_confirmation", {"side_guid": "SIDE-1", "mission_guid": "MISSION-1"})
     ],
@@ -1387,13 +1446,14 @@ def _validate_surface(entries: list[dict[str, object]]) -> None:
         "local": sum(entry["target"] == "local" for entry in entries),
         "mcp": sum(entry["expose_mcp"] is True for entry in entries),
     }
-    expected = {"entries": 62, "cmo": 58, "local": 4, "mcp": 54}
+    expected = {"entries": 81, "cmo": 77, "local": 4, "mcp": 72}
     if actual != expected:
         raise ValueError(f"operation surface mismatch: expected {expected}, got {actual}")
     hidden = {str(entry["name"]) for entry in entries if entry["expose_mcp"] is False}
     expected_hidden = {
         "bridge.reconcile",
         "unit.delete",
+        "editor_object.delete",
         "mission.delete",
         "compat.probe.step",
         "bridge.prepare",

@@ -95,7 +95,7 @@ class DestructiveConfirmationDescriptor(BaseModel):
 
     format: Literal["cmo-agent-bridge/destructive-confirmation/1"]
     root_key: Sha256
-    operation: Literal["unit.delete", "mission.delete"]
+    operation: Literal["unit.delete", "mission.delete", "editor_object.delete"]
     public_arguments: dict[str, JsonValue]
     resolved_target: DestructiveTarget
     scenario_lineage_id: UUID
@@ -148,6 +148,15 @@ class DestructiveConfirmationDescriptor(BaseModel):
     def validate_operation_arguments(self) -> DestructiveConfirmationDescriptor:
         if type(self.resolved_target) is not DestructiveTarget:
             raise ValueError("resolved destructive target must be exact")
+        if self.operation == "editor_object.delete":
+            if (
+                set(self.public_arguments) != {"side_guid", "target_guid", "object_kind"}
+                or not self.public_arguments["side_guid"]
+                or self.public_arguments["target_guid"] != self.resolved_target.guid
+                or self.public_arguments["object_kind"] != self.resolved_target.type
+            ):
+                raise ValueError("editor delete arguments do not match the resolved target")
+            return self
         if self.operation == "unit.delete":
             if self.public_arguments != {"unit_guid": self.resolved_target.guid}:
                 raise ValueError("unit delete arguments do not match the resolved target")
@@ -263,9 +272,7 @@ class ObsoleteQuarantineAbandonmentConfirmationDescriptor(BaseModel):
         extra="forbid", frozen=True, strict=True, revalidate_instances="always"
     )
 
-    format: Literal[
-        "cmo-agent-bridge/obsolete-quarantine-abandonment-confirmation/1"
-    ]
+    format: Literal["cmo-agent-bridge/obsolete-quarantine-abandonment-confirmation/1"]
     root_key: Sha256
     required_release_id: Sha256
     request_id: UUID
@@ -307,6 +314,7 @@ class ObsoleteQuarantineAbandonmentConfirmationDescriptor(BaseModel):
         if type(value) is not int or value < 0:
             raise ValueError("obsolete abandonment journal revision must be non-negative")
         return value
+
 
 def _require_destructive_descriptor(
     value: DestructiveConfirmationDescriptor,

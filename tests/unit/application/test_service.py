@@ -51,6 +51,7 @@ from cmo_agent_bridge.operations.models import (
     DestructivePreviewResult,
     DoctorCheck,
     DoctorResult,
+    EditorTargetResult,
     MissionResult,
     PrepareResult,
     ScenarioResult,
@@ -1456,6 +1457,20 @@ def _confirmation_application(
         arguments = {"side_guid": "SIDE-1", "mission_guid": "MISSION-1"}
         target = DestructiveTarget(guid="MISSION-1", name="CAP North", type="patrol")
         default_responses = (_mission_target_artifact, _mission_delete_artifact)
+    elif operation == "editor_object.delete":
+        arguments = {"side_guid": "SIDE-1", "target_guid": "RP-1", "object_kind": "reference_point"}
+        target = DestructiveTarget(guid="RP-1", name="Anchor", type="reference_point")
+        default_responses = (
+            lambda cmd: _domain_artifact(cmd, result={**arguments, "name": "Anchor"}),
+            lambda cmd: _domain_artifact(
+                cmd,
+                result={
+                    "deleted_guid": "RP-1",
+                    "deleted_name": "Anchor",
+                    "object_kind": "reference_point",
+                },
+            ),
+        )
     else:
         raise AssertionError(f"unsupported confirmation helper operation: {operation}")
     selected_binding = (
@@ -4008,6 +4023,19 @@ async def test_concrete_session_service_fits_application_on_one_channel(
             "The bridge cannot undo this action.",
             id="mission",
         ),
+        pytest.param(
+            "editor_object.delete",
+            {"side_guid": "SIDE-1", "target_guid": "RP-1", "object_kind": "reference_point"},
+            "editor_object.get",
+            {"side_guid": "SIDE-1", "target_guid": "RP-1", "object_kind": "reference_point"},
+            EditorTargetResult(
+                side_guid="SIDE-1", target_guid="RP-1", object_kind="reference_point", name="Anchor"
+            ),
+            DestructiveTarget(guid="RP-1", name="Anchor", type="reference_point"),
+            "Permanent editor deletion. Removing a side also removes all its units and contacts. "
+            "Deleting reference points may change missions and zones. This cannot be undone.",
+            id="reference-point",
+        ),
     ],
 )
 async def test_destructive_preview_resolves_exact_target_and_issues_bound_token(
@@ -4017,7 +4045,7 @@ async def test_destructive_preview_resolves_exact_target_and_issues_bound_token(
     arguments: dict[str, JsonValue],
     lookup_operation: str,
     lookup_arguments: dict[str, JsonValue],
-    target_result: UnitResult | MissionResult,
+    target_result: UnitResult | MissionResult | EditorTargetResult,
     target: DestructiveTarget,
     impact: str,
 ) -> None:
@@ -4923,6 +4951,29 @@ async def test_destructive_preview_request_id_is_local_to_each_execute_call(
         "destructive_policy",
         "close",
     ]
+
+
+@pytest.mark.asyncio
+async def test_editor_delete_confirm_rechecks_identity_and_sends_proof_once(
+    runtime_snapshot: RuntimeSnapshot,
+) -> None:
+    trace: list[object] = []
+    service, _, transport, _, confirmations, _, args = _confirmation_application(
+        runtime_snapshot, trace, operation="editor_object.delete"
+    )
+    outcome = await service.execute(
+        "editor_object.delete", args, confirmation_token=CONFIRMATION_TOKEN
+    )
+    assert outcome.ok and outcome.result == {
+        "deleted_guid": "RP-1",
+        "deleted_name": "Anchor",
+        "object_kind": "reference_point",
+    }
+    assert len(confirmations.consume_calls) == 1
+    read, write = transport.channel.commands
+    assert read.invocation.contract.name == "editor_object.get"
+    assert write.invocation.contract.name == "editor_object.delete"
+    assert write.body.arguments == {**args, "confirmation_proof": CONFIRMATION_PROOF}
 
 
 @pytest.mark.asyncio

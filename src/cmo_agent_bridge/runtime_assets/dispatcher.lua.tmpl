@@ -444,7 +444,10 @@ end
 local function status_result(lineage_id, activation_id)
     local ok, raw_build = pcall(GetBuildNumber)
     local build_text = ok and text_or(raw_build, "") or ""
-    local build = tonumber(string.match(build_text, "(%d+)")) or 1
+    -- Retail 1.10 prefixes the build with a product version, older releases did not.
+    local build = tonumber(string.match(string.lower(build_text), "build%s*[:#]?%s*(%d+)")
+        or string.match(build_text, "(%d%d%d%d+)")
+        or string.match(build_text, "^(%d+)")) or 1
     return Json.object({
         protocol = BRIDGE.protocol,
         runtime_version = BRIDGE.runtime_version,
@@ -452,6 +455,7 @@ local function status_result(lineage_id, activation_id)
         runtime_asset_sha256 = BRIDGE.runtime_asset_sha256,
         release_id = BRIDGE.release_id,
         build = math.max(1, math.floor(build)),
+        build_text = build_text,
         manifest_sha256 = BRIDGE.operation_manifest_sha256,
         lineage_id = lineage_id,
         activation_id = activation_id,
@@ -6773,8 +6777,20 @@ BRIDGE.mission_flight_plan_create_preflight = function(arguments)
     local before_mission, _ = mission_readback(side, side_selector, mission_guid)
     local before = mission_flight_plan_snapshot(before_mission)
     local before_guids = {}
+    local ordered = {}
     for _, flight in ipairs(before.flights) do
-        before_guids[lower_text(flight.guid)] = true
+        before_guids[flight.guid] = true
+        ordered[#ordered + 1] = flight.guid
+    end
+    -- CreateMissionFlightPlan can replace every existing course, even on a nil return.
+    -- Check the exact proposed replacement set in this tick, before claiming the request.
+    local expected = collect_ordered(arguments.replace_flight_guids)
+    assert(#expected == #ordered,
+        "CMO can erase existing flights. Re-list; rebuilding requires all current replace_flight_guids")
+    local checked = {}
+    for _, guid in ipairs(expected) do
+        assert(before_guids[guid] and not checked[guid], "Flight list changed; re-list before rebuilding")
+        checked[guid] = true
     end
 
     local options = {}
@@ -6790,6 +6806,7 @@ BRIDGE.mission_flight_plan_create_preflight = function(arguments)
         side_selector = side_selector,
         mission_guid = mission_guid,
         before_guids = before_guids,
+        ordered_guids = ordered,
         options = options,
     }
 end
@@ -6806,31 +6823,42 @@ local function mission_flight_plan_create_result(context)
         mission_guid,
         options
     )
-    if not ok or created == nil or created == false then
-        error(
-            "ScenEdit_CreateMissionFlightPlan failed: "
-                .. text_or(created, "no flight returned")
-        )
-    end
-
+    -- CMO 1900 can store TakeOffTime but return nil without generating a flight.
+    -- Compare the actual mission before deciding whether a flight was created.
     local after_mission, _ = mission_readback(side, side_selector, mission_guid)
     local actual = mission_flight_plan_snapshot(after_mission)
     local created_flight_guids = Json.array()
+    local removed_flight_guids = Json.array()
+    local retained = {}
     for _, flight in ipairs(actual.flights) do
-        if not before_guids[lower_text(flight.guid)] then
+        retained[flight.guid] = true
+        if not before_guids[flight.guid] then
             created_flight_guids[#created_flight_guids + 1] = flight.guid
         end
     end
-    if #created_flight_guids == 0 then
-        error("created flight plan was not present in mission readback")
+    for _, guid in ipairs(context.ordered_guids) do
+        if not retained[guid] then
+            removed_flight_guids[#removed_flight_guids + 1] = guid
+        end
+    end
+    local verified = #created_flight_guids > 0
+    local lost = not verified and #removed_flight_guids > 0
+    if not ok and not verified and not lost then
+        error("ScenEdit_CreateMissionFlightPlan raised: " .. tostring(created))
     end
     return Json.object({
+        status = verified and "verified" or (lost and "flights_removed" or "no_new_flights"),
+        verified = verified,
+        detail = lost and "Existing flights were removed without replacements. Stop and inspect the mission."
+            or verified and "New flight IDs observed; check removed IDs and the resulting course"
+            or "No new flight IDs. Schedule may have changed; check mission, aircraft and timing before retrying.",
         mission_guid = actual.mission_guid,
         mission_name = actual.mission_name,
         takeoff_time = actual.takeoff_time,
         time_on_target = actual.time_on_target,
         flights = actual.flights,
         created_flight_guids = created_flight_guids,
+        removed_flight_guids = removed_flight_guids,
     })
 end
 
@@ -7951,7 +7979,13 @@ local function normalize_script_newlines(script)
 end
 
 local BRIDGE_POLL_SCRIPT_PATH = "CMOAgentBridge/inbox/request.lua"
+BRIDGE.end_script_path = "CMOAgentBridge/on_scenario_ended.lua"
 local managed_bridge_selectors_cache = nil
+
+function BRIDGE.is_managed_script(script)
+    return string.find(script, BRIDGE_POLL_SCRIPT_PATH, 1, true) ~= nil
+        or string.find(script, BRIDGE.end_script_path, 1, true) ~= nil
+end
 
 local function record_managed_selector(selectors, value)
     local normalized = lower_text(value)
@@ -7970,11 +8004,12 @@ local function record_managed_wrapper(selectors, wrapper)
 end
 
 local function action_script_text(action)
+    action = safe_get(action, {"LuaScript"}) or action
     local script = text_or(
         safe_get(action, { "ScriptText", "scriptText", "scripttext" }),
         ""
     )
-    if string.find(script, BRIDGE_POLL_SCRIPT_PATH, 1, true) ~= nil then
+    if BRIDGE.is_managed_script(script) then
         return script
     end
     local selector = text_or(
@@ -8014,12 +8049,7 @@ local function managed_bridge_selectors()
             local actions = collect(safe_get(event, { "actions", "Actions" }))
             local is_bridge_event = false
             for _, action in ipairs(actions) do
-                if string.find(
-                    action_script_text(action),
-                    BRIDGE_POLL_SCRIPT_PATH,
-                    1,
-                    true
-                ) ~= nil then
+                if BRIDGE.is_managed_script(action_script_text(action)) then
                     is_bridge_event = true
                     break
                 end
@@ -8034,6 +8064,13 @@ local function managed_bridge_selectors()
                     for _, component in ipairs(collect(safe_get(event, key))) do
                         record_managed_wrapper(selectors, component)
                         record_managed_selector(selectors, component)
+                        local kind = safe_get(component, {"type", "Type"})
+                        local nested = kind and safe_get(component, {kind})
+                            or safe_get(component, {"LuaScript", "ScenEnded"})
+                        if nested then
+                            record_managed_wrapper(selectors, nested)
+                            record_managed_selector(selectors, safe_get(nested, {"ID"}))
+                        end
                     end
                 end
             end
@@ -8049,7 +8086,7 @@ local function managed_bridge_selectors()
                 safe_get(action, { "ScriptText", "scriptText", "scripttext" }),
                 ""
             )
-            if string.find(script, BRIDGE_POLL_SCRIPT_PATH, 1, true) ~= nil then
+            if BRIDGE.is_managed_script(script) then
                 record_managed_wrapper(selectors, action)
             end
         end
@@ -8457,6 +8494,182 @@ local function lua_call_result(arguments)
     error("lua.call function is not enabled")
 end
 
+@@PLANNING@@
+
+-- This operation has no script or selector inputs. It never modifies an existing event.
+function UnitRead.ensure_end_capture()
+    local path = BRIDGE.end_script_path
+    local script = "return ScenEdit_RunScript('" .. path .. "')"
+    local name = "CAB End Capture"
+    local created_guid = nil
+    local function reply(status, guid, detail)
+        return Json.object({
+            status = status, verified = status == "created" or status == "existing",
+            event_guid = guid or Json.null, detail = detail,
+        })
+    end
+    local function text(action)
+        local payload = safe_get(action, {"LuaScript"}) or action
+        return text_or(safe_get(payload, {"ScriptText", "scripttext", "scriptText"}), "")
+    end
+    local function matches(value)
+        local call = value:gsub("^%s*return%s+", ""):gsub("^%s+", ""):gsub("%s*;?%s*$", "")
+        local quoted = call:match("^ScenEdit_RunScript%s*%(%s*'(.-)'%s*%)$")
+            or call:match('^ScenEdit_RunScript%s*%(%s*"(.-)"%s*%)$')
+        return quoted == path
+    end
+    local function verify(event, active)
+        local triggers = collect(safe_get(event, {"triggers","Triggers"}))
+        local actions = collect(safe_get(event, {"actions","Actions"}))
+        local conditions = safe_get(event, {"conditions","Conditions"})
+        return #triggers == 1
+            and (safe_get(triggers[1], {"ScenEnded"}) ~= nil
+                or safe_get(triggers[1], {"type","Type"}) == "ScenEnded")
+            and #actions == 1 and matches(text(actions[1]))
+            and conditions ~= nil and #collect(conditions) == 0
+            and boolean_or(safe_get(event, {"isActive","IsActive"}), nil) == active
+            and boolean_or(safe_get(event, {"isRepeatable","IsRepeatable"}), nil) == false
+            and tonumber(safe_get(event, {"probability","Probability"})) == 100
+    end
+    local function check()
+        local events = ScenEdit_GetEvents(0)
+        if events == nil then return reply("unavailable", nil, "Cannot list events") end
+        local existing, occupied = nil, false
+        for _, event in ipairs(collect(events)) do
+            local label = safe_get(event, {"description", "Description", "name"})
+            if lower_text(label) == lower_text(name) then occupied = true end
+            for _, action in ipairs(collect(safe_get(event, {"actions", "Actions"}))) do
+                if string.find(lower_text(text(action)), "on_scenario_ended.lua", 1, true) then
+                    local id = object_guid(event)
+                    if existing or id == "" or not verify(event, true) then
+                        return reply("conflict", id, "Duplicate, disabled or non-dedicated hook; no changes")
+                    end
+                    existing = id
+                end
+            end
+        end
+        if existing then return reply("existing", existing, "Verified existing ScenEnded event") end
+        if occupied then return reply("conflict", nil, "Reserved event name in use; no changes") end
+        return nil
+    end
+    local ok, found = pcall(check)
+    if not ok then return reply("unavailable", nil, "Could not inspect existing events") end
+    if found then return found end
+
+    local function component_id(component, group, kind)
+        local nested = safe_get(component, {group})
+        local payload = nested and safe_get(nested, {kind}) or component
+        local id = text_or(safe_get(payload, {"ID","guid","Guid","GUID"}), "")
+        assert(id ~= "", "Missing " .. kind .. " identifier")
+        return id
+    end
+    local function install()
+        local event = ScenEdit_SetEvent(name, {
+            mode="add", isActive=false, isShown=false, IsRepeatable=false, Probability=100,
+        })
+        local id = object_guid(event)
+        assert(id ~= "", "Event creation did not return a GUID")
+        created_guid = id
+        local trigger = ScenEdit_SetTrigger({
+            mode="add", type="ScenEnded", description=name .. " Trigger " .. id,
+        })
+        local trigger_id = component_id(trigger, "triggers", "ScenEnded")
+        local action = ScenEdit_SetAction({
+            mode="add", type="LuaScript", description=name .. " Action " .. id, ScriptText=script,
+        })
+        local action_id = component_id(action, "actions", "LuaScript")
+        assert(ScenEdit_SetEventTrigger(id, {mode="add", description=trigger_id}), "Trigger link failed")
+        assert(ScenEdit_SetEventAction(id, {mode="add", description=action_id}), "Action link failed")
+        assert(verify(ScenEdit_GetEvent(id, 0), false), "Inactive event readback failed")
+        assert(ScenEdit_SetEvent(id, {mode="update", isActive=true}), "Activation failed")
+        assert(verify(ScenEdit_GetEvent(id, 0), true), "Active event readback failed")
+    end
+    local installed, reason = pcall(install)
+    if not installed then
+        return reply("incomplete", created_guid, "Inspect before retry: " .. tostring(reason))
+    end
+    return reply("created", created_guid, "Verified new ScenEnded event")
+end
+
+-- One poll, one player side. Avoid fetching detailed wrappers for an entire air force.
+function UnitRead.situation(scenario, lineage_id, arguments)
+    local meta = scenario_result(scenario, lineage_id)
+    if meta.player_side_guid == Json.null or not meta.player_side_guid then
+        error("No live player side; select a player or use explicit editor reads")
+    end
+    local selector = { side_guid = meta.player_side_guid }
+    local side = resolve_side(selector)
+    local player = side_full_result(side)
+    if player.guid ~= meta.player_side_guid then error("Player side identity changed") end
+    local api_side = side_api_selector(selector, side)
+    local result = Json.object({
+        scenario = meta, player = Json.object(player), score = Json.null,
+        truncated = Json.array(), unavailable = Json.array(),
+    })
+    local ok, score = pcall(ScenEdit_GetScore, api_side)
+    if ok and tonumber(score) then
+        result.score = integer_or(score, 0)
+    else
+        result.unavailable[1] = "score"
+    end
+    local limit = math.max(1, math.min(50, integer_or(arguments.page_size, 25)))
+    local function section(name, source, project)
+        local success, rows, more = pcall(function()
+            local list = source()
+            if list == nil then error("section unavailable") end
+            local page = Json.array()
+            local size = 0
+            for _, item in ipairs(list) do
+                if #page >= limit then return page, true end
+                local row = Json.object(project(item))
+                if not row.guid or row.guid == "" then error("missing GUID") end
+                size = size + #Json.encode(row) + 1
+                if size > 11000 then return page, true end
+                page[#page + 1] = row
+            end
+            return page, false
+        end)
+        result[name] = success and rows or Json.array()
+        if not success then
+            result.unavailable[#result.unavailable + 1] = name
+        elseif more then
+            result.truncated[#result.truncated + 1] = name
+        end
+    end
+    local function objects(list)
+        if list == nil then error("list unavailable") end
+        return collect(list)
+    end
+    section("units", function()
+        return objects(safe_get(side, {"units", "Units"}))
+    end, function(unit)
+        return { guid = object_guid(unit), name = object_name(unit) }
+    end)
+    section("missions", function()
+        return objects(ScenEdit_GetMissions(api_side))
+    end, function(mission)
+        return {
+            guid = object_guid(mission), name = object_name(mission),
+            mission_class = mission_class_values(mission),
+            active = boolean_or(safe_get(mission, {"isactive","isActive","IsActive"}), false),
+        }
+    end)
+    section("contacts", function()
+        return objects(ScenEdit_GetContacts(api_side))
+    end, function(contact)
+        local c = contact_full_result(contact, player.guid)
+        return { guid=c.guid, name=c.name, type=c.type, posture=c.posture,
+            latitude=c.latitude, longitude=c.longitude }
+    end)
+    section("points", function()
+        return objects(safe_get(side, {"rps", "RPs", "referencepoints", "ReferencePoints"}))
+    end, function(point)
+        local p = reference_point_full_result(point, side)
+        return { guid=p.guid, name=p.name, latitude=p.latitude, longitude=p.longitude }
+    end)
+    return result
+end
+
 local function response_error(code, message, details, mutation_not_started)
     local failure = Json.object({
         code = code,
@@ -8816,6 +9029,34 @@ function UnitRead.write_scenario_end_snapshot(options, binding, frozen)
     return false
 end
 
+BRIDGE.write_selectors = {
+@@WRITE_SELECTORS@@
+}
+
+-- Only runs before a handler can start. Safe reads must not carry this evidence.
+function BRIDGE.not_started(delivery, operation, arguments)
+    local selector = operation
+    if operation == "lua.call" then
+        selector = operation .. ":" .. tostring(arguments["function"])
+    elseif operation == "compat.probe.step" then
+        selector = operation .. ":" .. tostring(arguments.step)
+    end
+    if not BRIDGE.write_selectors[selector]
+        and not (operation == "bridge.reconcile" and arguments.confirmation_proof ~= nil)
+    then
+        return nil
+    end
+    return Json.object({
+        schema_version = 1,
+        stage = "handler_preflight",
+        request_id = delivery.request_id,
+        request_hash = delivery.request_hash,
+        operation = operation,
+        mutation_barrier_written = false,
+        execute_started = false,
+    })
+end
+
 local function dispatch()
     local delivery = CMO_AGENT_BRIDGE_DELIVERY
     if type(delivery) ~= "table" or delivery.delivery_kind ~= "request" then
@@ -8891,7 +9132,8 @@ local function dispatch()
         local failure = response_error(
             "SCENARIO_CHANGED",
             "the loaded scenario differs from the active bridge session",
-            Json.object({ observed_lineage_id = lineage_id })
+            Json.object({ observed_lineage_id = lineage_id }),
+            BRIDGE.not_started(delivery, operation, arguments)
         )
         return emit_response(
             delivery,
@@ -8899,11 +9141,28 @@ local function dispatch()
         )
     end
 
-    CMO_AGENT_BRIDGE_END_BINDING = {
-        lineage_id = lineage_id,
-        activation_id = activation_id,
-        runtime_tag = BRIDGE.runtime_tag,
-    }
+    -- A queue entry can outlive a later successful handshake.  Its own
+    -- activation is still valid in this loaded run, but it does not own the
+    -- terminal report. A reload clears these Lua globals, even for the same file.
+    local binding = CMO_AGENT_BRIDGE_END_BINDING
+    local same_run = type(binding) == "table"
+        and binding.runtime_tag == BRIDGE.runtime_tag
+        and binding.lineage_id == lineage_id
+    if operation ~= "bridge.status" and not (same_run and (
+        binding.activation_id == activation_id
+        or (binding.accepted and binding.accepted[activation_id])
+    )) then
+        local failure = response_error(
+            "ACTIVATION_MISMATCH",
+            "the active Lua run has not accepted this activation",
+            Json.object(),
+            BRIDGE.not_started(delivery, operation, arguments)
+        )
+        return emit_response(
+            delivery,
+            envelope(delivery, lineage_id, activation_id, scenario_time, Json.null, failure)
+        )
+    end
 
     local handler
     local preflight
@@ -8911,6 +9170,15 @@ local function dispatch()
         handler = function() return status_result(lineage_id, activation_id) end
     elseif operation == "scenario.get" then
         handler = function() return scenario_result(scenario, lineage_id) end
+    elseif operation == "situation.get" then
+        handler = function() return UnitRead.situation(scenario, lineage_id, arguments) end
+    elseif operation == "end_capture.ensure" then
+        handler = function() return UnitRead.ensure_end_capture() end
+    elseif BRIDGE.planning_reads[operation] then
+        handler = function() return BRIDGE.planning_reads[operation](arguments) end
+    elseif BRIDGE.planning_edits[operation] then
+        preflight = function() return BRIDGE.planning_edits[operation](arguments) end
+        handler = function(apply) return apply() end
     elseif operation == "scenario.time_compression.set" then
         handler = function() return scenario_time_compression_set_result(arguments) end
     elseif operation == "side.list" then
@@ -9318,15 +9586,6 @@ local function dispatch()
     if preflight ~= nil then
         local preflight_ok, preflight_result = pcall(preflight)
         if not preflight_ok then
-            local mutation_not_started = Json.object({
-                schema_version = 1,
-                stage = "handler_preflight",
-                request_id = delivery.request_id,
-                request_hash = delivery.request_hash,
-                operation = operation,
-                mutation_barrier_written = false,
-                execute_started = false,
-            })
             local failure = response_error(
                 "CMO_LUA_ERROR",
                 "CMO Lua handler preflight failed",
@@ -9334,7 +9593,7 @@ local function dispatch()
                     operation = operation,
                     reason = text_or(preflight_result, "unknown error"),
                 }),
-                mutation_not_started
+                BRIDGE.not_started(delivery, operation, arguments)
             )
             return emit_response(
                 delivery,
@@ -9363,6 +9622,16 @@ local function dispatch()
             delivery,
             envelope(delivery, lineage_id, activation_id, scenario_time, Json.null, failure)
         )
+    end
+    if operation == "bridge.status" then
+        local accepted = same_run and binding.accepted or {}
+        if same_run then accepted[binding.activation_id] = true end
+        CMO_AGENT_BRIDGE_END_BINDING = {
+            lineage_id = lineage_id,
+            activation_id = activation_id,
+            runtime_tag = BRIDGE.runtime_tag,
+            accepted = accepted,
+        }
     end
     return emit_response(
         delivery,

@@ -172,11 +172,16 @@ ground-truth order of battle.
 4. Add them to inactive missions only after geometry is correct.
 5. Advance time and test anchor movement, heading change, anchor loss, group-lead change where
    relevant, and save/reload before relying on the moving area.
-6. Treat exclusion, no-navigation, standard, and custom-environment zones as non-current bridge
-   capabilities unless dedicated tools are registered.
+6. Use `cmo_zone_list`, `cmo_zone_add` and `cmo_zone_update` for independent standard,
+   exclusion and no-navigation zones. These differ from mission areas. Start inactive; verify
+   each generated point, affected class and posture before activation. Custom environment zones
+   still require the editor.
 
-Relative mission geometry is current. Independent zone objects exposed by `ScenEdit_AddZone` and
-`ScenEdit_SetZone` are not.
+Use `cmo_unit_editor_get` before `cmo_unit_initial_set` or `cmo_unit_host`. Distinguish assigning
+a home base from physically moving a hosted unit. Read a group with `cmo_formation_get` before
+assigning a member station. For deletion, verify kind, side and GUID using `cmo_editor_object_get`,
+check dependents and follow the exact preview/confirm flow. Never enable destructive writes to
+work around an access failure.
 
 ### 5. Missions and operation architecture
 
@@ -197,15 +202,18 @@ For advanced air planning:
 
 - Create a real task pool with `cmo_mission_create(category="task_pool", ...)`, wait for its GUID,
   then create child packages with `category="package"` and that exact `parent_task_pool_guid`.
-- Generate flights with `cmo_mission_flight_plan_create` using exactly one takeoff or target-time
-  schedule, then inspect every returned flight and waypoint through
-  `cmo_mission_flight_plan_list`.
+- Use `cmo_mission_flight_plan_list` before and after `cmo_mission_flight_plan_create`.
+  Supply one takeoff or target-time schedule. CMO can discard existing plans without
+  replacements. Work on a copy; follow the [full rebuild rules](tool-catalog.md#operation-planner-and-flight-tools).
 - Configure receiver and tanker mission policy with `cmo_mission_air_refueling_update`.
 - Verify package parent/child readback, flight timing, tanker fields, and save/reload before
   release.
-- Operation-planner phase/dependency fields, automatic multi-mission queues, and generated-flight
-  waypoint mutation remain unavailable. Model those explicitly in the design and use event gates,
-  regenerated plans, or manual authoring only when necessary.
+- Use [planner tools](tool-catalog.md#operation-planner-and-flight-tools) for H/L clocks, mission
+  phase, priority, activation predicates and the unit's ordered mission queue. Test the transition
+  itself, not just the saved graph. Re-list flights after editing each waypoint and verify timing.
+- For a saved design, inspect the intended file with `cmo_scenario_file_get` before loading.
+  It shows only the file's player side. Resolve live IDs after loading. Re-test on a copy, and
+  distinguish the final Scoring Log from the earlier ScenEnded snapshot.
 
 ### 6. Doctrine, WRA, and EMCON
 
@@ -452,8 +460,8 @@ information. Fix the lowest causal layer rather than compensating with unrelated
 - [ ] Special actions have correct visibility, repeatability, descriptions, and effects.
 - [ ] Score changes, caps, messages, and termination conditions match the briefing.
 - [ ] No debug, omniscient, or author-only action remains unintentionally player-accessible.
-- [ ] Any remaining operation-planner, multi-mission, waypoint-mutation, or zone-object dependency
-      is implemented manually and labeled, or removed from the design.
+- [ ] Required clocks, phase gates, assignment queues, zones and flights survive reload and
+      act as expected; label unsupported settings and do not rely on unverified results.
 - [ ] The polling event is enabled, repeatable, isolated from game logic, and survives save/reload.
 - [ ] A separate enabled, non-repeatable `ScenEnded` event records the end snapshot; its timing
       and any remaining final-score uncertainty are verified and disclosed.

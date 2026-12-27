@@ -244,6 +244,7 @@ class SessionService:
         self._status_timeout_seconds = timeout
         self._issued_request_ids: set[UUID] = set()
         self._issued_activation_candidates: set[UUID] = set()
+        self._read_activation: SessionActivation | None = None
 
     @property
     def runtime_snapshot(self) -> RuntimeSnapshot:
@@ -305,7 +306,9 @@ class SessionService:
             timeout_seconds,
             require_read=True,
         )
-        activation = await self.handshake(channel)
+        activation = self._current_read_activation(channel)
+        if activation is None:
+            activation = await self.handshake(channel)
         command = self.prepare_exchange(
             activation,
             invocation,
@@ -316,6 +319,29 @@ class SessionService:
             command=command,
             rehandshakes_used=0,
         )
+
+    def _current_read_activation(self, channel: BridgeChannel) -> SessionActivation | None:
+        """Reuse the handshake, never the result of a previous game read."""
+        cached = self._read_activation
+        if cached is None:
+            return None
+        process = self._validated_channel_process(channel)
+        record = self._session_store.load(self._scope.root_key)
+        if (
+            record is None
+            or (record.process_pid, record.process_create_time)
+            != (process.pid, process.create_time)
+            or record.runtime_snapshot != self._runtime_snapshot
+            or record.activation_id != cached.status.activation_id
+            or record.scenario_lineage_id != cached.status.lineage_id
+        ):
+            self._read_activation = None
+            return None
+        return cached
+
+    def _remember(self, activation: SessionActivation) -> SessionActivation:
+        self._read_activation = activation
+        return activation
 
     async def reprepare_read_after_activation_mismatch(
         self,
@@ -369,6 +395,7 @@ class SessionService:
         ):
             raise _invalid_argument("accepted lineage ID must be an exact UUIDv4")
         process = self._validated_channel_process(channel)
+        self._read_activation = None
         loaded = self._session_store.load(self._scope.root_key)
         continuing = (
             loaded is not None
@@ -449,10 +476,12 @@ class SessionService:
                     process,
                     expected_activation_id=loaded.activation_id,
                 )
-                return SessionActivation(
-                    status_request_id=bootstrap_request_id,
-                    status=bootstrap_status,
-                    response_artifact=bootstrap_artifact,
+                return self._remember(
+                    SessionActivation(
+                        status_request_id=bootstrap_request_id,
+                        status=bootstrap_status,
+                        response_artifact=bootstrap_artifact,
+                    )
                 )
             if error.code is not ErrorCode.SCENARIO_CHANGED:
                 raise
@@ -502,10 +531,12 @@ class SessionService:
                 process,
                 expected_activation_id=accepted_guard.activation_id,
             )
-            return SessionActivation(
-                status_request_id=second_request_id,
-                status=second_status,
-                response_artifact=second_artifact,
+            return self._remember(
+                SessionActivation(
+                    status_request_id=second_request_id,
+                    status=second_status,
+                    response_artifact=second_artifact,
+                )
             )
         if accept_lineage_id is not None:
             raise _invalid_argument(
@@ -516,10 +547,12 @@ class SessionService:
             process,
             expected_activation_id=(None if loaded is None else loaded.activation_id),
         )
-        return SessionActivation(
-            status_request_id=request_id,
-            status=status,
-            response_artifact=artifact,
+        return self._remember(
+            SessionActivation(
+                status_request_id=request_id,
+                status=status,
+                response_artifact=artifact,
+            )
         )
 
     async def _exchange_status(

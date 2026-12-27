@@ -9,6 +9,7 @@ from uuid import UUID
 
 import typer
 from pydantic import JsonValue
+from cmo_agent_bridge.scenario_context import SavedFileQuery, SavedSection
 
 from cmo_agent_bridge import __version__
 from cmo_agent_bridge.application.queue_models import QueueWaitResult, QueuedOperationReceipt
@@ -287,6 +288,25 @@ def request_cancel(
     try:
         runtime = build_application_runtime(game_root=game_root)
         result = runtime.queue_service.cancel(request_id=request_id)
+    except BridgeError as error:
+        _fail(error, exit_code=2)
+        return
+    _emit(result.model_dump(mode="json"))
+
+
+@app.command("scenario-file")
+def scenario_file(
+    path: Path = typer.Argument(..., exists=True, dir_okay=False, resolve_path=True),
+    section: SavedSection = typer.Option("all"),
+    offset: int = typer.Option(0, min=0, max=2_147_483_647),
+    limit: int = typer.Option(100, min=1, max=500),
+    game_root: Path | None = typer.Option(None, "--game-root", resolve_path=True),
+) -> None:
+    """Inspect a saved .scen or .save as its player side, without starting CMO."""
+    try:
+        manager = McpRuntimeManager(game_root=game_root)
+        page = SavedFileQuery(section=section, offset=offset, limit=limit)
+        result = asyncio.run(manager.scenario_file_get(str(path), page))
     except BridgeError as error:
         _fail(error, exit_code=2)
         return

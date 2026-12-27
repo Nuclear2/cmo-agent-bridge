@@ -1698,7 +1698,7 @@ async def test_prepare_read_attempt_handshakes_then_builds_a_fresh_contextual_co
         registry=OPERATION_REGISTRY,
         runtime_snapshot=running_snapshot,
         wall_clock=_WallClock(200),
-        uuid4_source=_UuidSequence(CANDIDATE_1, REQUEST_1, REQUEST_2),
+        uuid4_source=_UuidSequence(CANDIDATE_1, REQUEST_1, REQUEST_2, REQUEST_3),
         status_timeout_seconds=0.5,
     )
     invocation = OPERATION_REGISTRY.resolve_invocation("scenario.get", {})
@@ -1721,6 +1721,10 @@ async def test_prepare_read_attempt_handshakes_then_builds_a_fresh_contextual_co
     assert attempt.command.body.expected_activation_id == CANDIDATE_1
     assert attempt.command.body.operation == "scenario.get"
     assert attempt.command.body.arguments == {}
+    followup = await service.prepare_read_attempt(channel, invocation, timeout_seconds=1.25)
+    assert followup.command.request_id == REQUEST_3
+    assert followup.activation.status_request_id == REQUEST_1
+    assert followup.command.body.expected_activation_id == CANDIDATE_1
     assert len(channel.commands) == 1
 
 

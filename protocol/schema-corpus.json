@@ -290,6 +290,706 @@
     },
     {
       "caller_arguments": {},
+      "id": "situation.get:valid",
+      "invariant_id": null,
+      "operation": "situation.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "page_size": 25
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true
+      },
+      "id": "situation.get:invalid-extra",
+      "invariant_id": null,
+      "operation": "situation.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true
+      }
+    },
+    {
+      "caller_arguments": {},
+      "id": "end_capture.ensure:valid",
+      "invariant_id": null,
+      "operation": "end_capture.ensure",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {}
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true
+      },
+      "id": "end_capture.ensure:invalid-extra",
+      "invariant_id": null,
+      "operation": "end_capture.ensure",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true
+      }
+    },
+    {
+      "caller_arguments": {
+        "side_guid": "SIDE-1"
+      },
+      "id": "operation.get:valid",
+      "invariant_id": null,
+      "operation": "operation.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "side_guid": "SIDE-1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "side_guid": "SIDE-1"
+      },
+      "id": "operation.get:invalid-extra",
+      "invariant_id": null,
+      "operation": "operation.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "side_guid": "SIDE-1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "h_hour": "2026/05/22 18:00:00",
+        "side_guid": "SIDE-1"
+      },
+      "id": "operation.set:valid",
+      "invariant_id": null,
+      "operation": "operation.set",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "h_hour": "2026/05/22 18:00:00",
+        "h_hour_mission_guid": null,
+        "l_hour": null,
+        "l_hour_mission_guid": null,
+        "relative": null,
+        "side_guid": "SIDE-1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "h_hour": "2026/05/22 18:00:00",
+        "side_guid": "SIDE-1"
+      },
+      "id": "operation.set:invalid-extra",
+      "invariant_id": null,
+      "operation": "operation.set",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "h_hour": "2026/05/22 18:00:00",
+        "side_guid": "SIDE-1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "after_mission_guids": [
+          "M-1"
+        ],
+        "mission_guid": "M-2",
+        "prerequisites_enabled": true,
+        "side_guid": "SIDE-1"
+      },
+      "id": "mission.planner.set:valid",
+      "invariant_id": null,
+      "operation": "mission.planner.set",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "after_mission_guids": [
+          "M-1"
+        ],
+        "complete_after_seconds": null,
+        "completion_enabled": null,
+        "mission_guid": "M-2",
+        "operation_name": null,
+        "phase": null,
+        "prerequisites_enabled": true,
+        "prerequisites_operator": null,
+        "priority_weight": null,
+        "side_guid": "SIDE-1",
+        "start_offset_seconds": null,
+        "start_time_enabled": null
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "after_mission_guids": [
+          "M-1"
+        ],
+        "mission_guid": "M-2",
+        "prerequisites_enabled": true,
+        "side_guid": "SIDE-1"
+      },
+      "id": "mission.planner.set:invalid-extra",
+      "invariant_id": null,
+      "operation": "mission.planner.set",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "after_mission_guids": [
+          "M-1"
+        ],
+        "mission_guid": "M-2",
+        "prerequisites_enabled": true,
+        "side_guid": "SIDE-1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "unit_guid": "UNIT-1"
+      },
+      "id": "unit.mission_queue.get:valid",
+      "invariant_id": null,
+      "operation": "unit.mission_queue.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "unit_guid": "UNIT-1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "unit_guid": "UNIT-1"
+      },
+      "id": "unit.mission_queue.get:invalid-extra",
+      "invariant_id": null,
+      "operation": "unit.mission_queue.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "unit_guid": "UNIT-1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "mission_guids": [
+          "M-1",
+          "M-2"
+        ],
+        "unit_guid": "UNIT-1"
+      },
+      "id": "unit.mission_queue.set:valid",
+      "invariant_id": null,
+      "operation": "unit.mission_queue.set",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "allow_multi_mission": true,
+        "mission_guids": [
+          "M-1",
+          "M-2"
+        ],
+        "unit_guid": "UNIT-1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "mission_guids": [
+          "M-1",
+          "M-2"
+        ],
+        "unit_guid": "UNIT-1"
+      },
+      "id": "unit.mission_queue.set:invalid-extra",
+      "invariant_id": null,
+      "operation": "unit.mission_queue.set",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "mission_guids": [
+          "M-1",
+          "M-2"
+        ],
+        "unit_guid": "UNIT-1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "target": "scenario"
+      },
+      "id": "editor.fields.get:valid",
+      "invariant_id": null,
+      "operation": "editor.fields.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "flight_guid": null,
+        "object_guid": null,
+        "side_guid": null,
+        "target": "scenario"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "target": "scenario"
+      },
+      "id": "editor.fields.get:invalid-extra",
+      "invariant_id": null,
+      "operation": "editor.fields.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "target": "scenario"
+      }
+    },
+    {
+      "caller_arguments": {
+        "kind": "standard",
+        "side_guid": "SIDE-1"
+      },
+      "id": "zone.list:valid",
+      "invariant_id": null,
+      "operation": "zone.list",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "kind": "standard",
+        "side_guid": "SIDE-1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "kind": "standard",
+        "side_guid": "SIDE-1"
+      },
+      "id": "zone.list:invalid-extra",
+      "invariant_id": null,
+      "operation": "zone.list",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "kind": "standard",
+        "side_guid": "SIDE-1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "kind": "standard",
+        "name": "Sample",
+        "side_guid": "SIDE-1",
+        "vertices": [
+          {
+            "latitude": 1,
+            "longitude": 1,
+            "name": "A"
+          },
+          {
+            "latitude": 2,
+            "longitude": 2,
+            "name": "B"
+          },
+          {
+            "latitude": 1,
+            "longitude": 2,
+            "name": "C"
+          }
+        ]
+      },
+      "id": "zone.add:valid",
+      "invariant_id": null,
+      "operation": "zone.add",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "active": false,
+        "affects": null,
+        "kind": "standard",
+        "locked": null,
+        "mark_as": null,
+        "name": "Sample",
+        "side_guid": "SIDE-1",
+        "vertices": [
+          {
+            "latitude": 1.0,
+            "longitude": 1.0,
+            "name": "A"
+          },
+          {
+            "latitude": 2.0,
+            "longitude": 2.0,
+            "name": "B"
+          },
+          {
+            "latitude": 1.0,
+            "longitude": 2.0,
+            "name": "C"
+          }
+        ]
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "kind": "standard",
+        "name": "Sample",
+        "side_guid": "SIDE-1",
+        "vertices": [
+          {
+            "latitude": 1,
+            "longitude": 1,
+            "name": "A"
+          },
+          {
+            "latitude": 2,
+            "longitude": 2,
+            "name": "B"
+          },
+          {
+            "latitude": 1,
+            "longitude": 2,
+            "name": "C"
+          }
+        ]
+      },
+      "id": "zone.add:invalid-extra",
+      "invariant_id": null,
+      "operation": "zone.add",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "kind": "standard",
+        "name": "Sample",
+        "side_guid": "SIDE-1",
+        "vertices": [
+          {
+            "latitude": 1,
+            "longitude": 1,
+            "name": "A"
+          },
+          {
+            "latitude": 2,
+            "longitude": 2,
+            "name": "B"
+          },
+          {
+            "latitude": 1,
+            "longitude": 2,
+            "name": "C"
+          }
+        ]
+      }
+    },
+    {
+      "caller_arguments": {
+        "active": true,
+        "kind": "standard",
+        "side_guid": "SIDE-1",
+        "zone_guid": "Z"
+      },
+      "id": "zone.update:valid",
+      "invariant_id": null,
+      "operation": "zone.update",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "active": true,
+        "kind": "standard",
+        "locked": null,
+        "rename": null,
+        "side_guid": "SIDE-1",
+        "zone_guid": "Z"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "active": true,
+        "kind": "standard",
+        "side_guid": "SIDE-1",
+        "zone_guid": "Z"
+      },
+      "id": "zone.update:invalid-extra",
+      "invariant_id": null,
+      "operation": "zone.update",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "active": true,
+        "kind": "standard",
+        "side_guid": "SIDE-1",
+        "zone_guid": "Z"
+      }
+    },
+    {
+      "caller_arguments": {
+        "unit_guid": "U"
+      },
+      "id": "unit.editor.get:valid",
+      "invariant_id": null,
+      "operation": "unit.editor.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "unit_guid": "U"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "unit_guid": "U"
+      },
+      "id": "unit.editor.get:invalid-extra",
+      "invariant_id": null,
+      "operation": "unit.editor.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "unit_guid": "U"
+      }
+    },
+    {
+      "caller_arguments": {
+        "heading": 180,
+        "unit_guid": "U"
+      },
+      "id": "unit.initial.set:valid",
+      "invariant_id": null,
+      "operation": "unit.initial.set",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "auto_detectable": null,
+        "heading": 180.0,
+        "latitude": null,
+        "longitude": null,
+        "ready_minutes": null,
+        "unit_guid": "U"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "heading": 180,
+        "unit_guid": "U"
+      },
+      "id": "unit.initial.set:invalid-extra",
+      "invariant_id": null,
+      "operation": "unit.initial.set",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "heading": 180,
+        "unit_guid": "U"
+      }
+    },
+    {
+      "caller_arguments": {
+        "mode": "assign_base",
+        "parent_guid": "B",
+        "unit_guid": "U"
+      },
+      "id": "unit.host:valid",
+      "invariant_id": null,
+      "operation": "unit.host",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "mode": "assign_base",
+        "parent_guid": "B",
+        "unit_guid": "U"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "mode": "assign_base",
+        "parent_guid": "B",
+        "unit_guid": "U"
+      },
+      "id": "unit.host:invalid-extra",
+      "invariant_id": null,
+      "operation": "unit.host",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "mode": "assign_base",
+        "parent_guid": "B",
+        "unit_guid": "U"
+      }
+    },
+    {
+      "caller_arguments": {
+        "unit_guid": "G"
+      },
+      "id": "formation.get:valid",
+      "invariant_id": null,
+      "operation": "formation.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "unit_guid": "G"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "unit_guid": "G"
+      },
+      "id": "formation.get:invalid-extra",
+      "invariant_id": null,
+      "operation": "formation.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "unit_guid": "G"
+      }
+    },
+    {
+      "caller_arguments": {
+        "bearing_deg": 90,
+        "bearing_type": "rotating",
+        "distance_nm": 1,
+        "unit_guid": "U"
+      },
+      "id": "formation.set:valid",
+      "invariant_id": null,
+      "operation": "formation.set",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "bearing_deg": 90.0,
+        "bearing_type": "rotating",
+        "distance_nm": 1.0,
+        "sprint_drift": false,
+        "unit_guid": "U"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "bearing_deg": 90,
+        "bearing_type": "rotating",
+        "distance_nm": 1,
+        "unit_guid": "U"
+      },
+      "id": "formation.set:invalid-extra",
+      "invariant_id": null,
+      "operation": "formation.set",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "bearing_deg": 90,
+        "bearing_type": "rotating",
+        "distance_nm": 1,
+        "unit_guid": "U"
+      }
+    },
+    {
+      "caller_arguments": {
+        "action": "refresh",
+        "flight_guid": "F",
+        "mission_guid": "M",
+        "side_guid": "S"
+      },
+      "id": "mission.flight_waypoint.edit:valid",
+      "invariant_id": null,
+      "operation": "mission.flight_waypoint.edit",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "action": "refresh",
+        "flight_guid": "F",
+        "index": null,
+        "latitude": null,
+        "longitude": null,
+        "mission_guid": "M",
+        "name": null,
+        "side_guid": "S",
+        "waypoint_guid": null
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "action": "refresh",
+        "flight_guid": "F",
+        "mission_guid": "M",
+        "side_guid": "S"
+      },
+      "id": "mission.flight_waypoint.edit:invalid-extra",
+      "invariant_id": null,
+      "operation": "mission.flight_waypoint.edit",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "action": "refresh",
+        "flight_guid": "F",
+        "mission_guid": "M",
+        "side_guid": "S"
+      }
+    },
+    {
+      "caller_arguments": {},
       "id": "side.list:valid",
       "invariant_id": null,
       "operation": "side.list",
@@ -3024,6 +3724,7 @@
       "wire_arguments": {
         "date_on_target": "2026/07/16",
         "mission_guid": "MISSION-1",
+        "replace_flight_guids": null,
         "side_guid": "SIDE-1",
         "takeoff_date": null,
         "takeoff_time": null,
@@ -3033,6 +3734,9 @@
     {
       "caller_arguments": {
         "mission_guid": "MISSION-1",
+        "replace_flight_guids": [
+          "EXISTING-FLIGHT-1"
+        ],
         "side_guid": "SIDE-1",
         "takeoff_date": "2026/07/16",
         "takeoff_time": "10:00:00"
@@ -3046,6 +3750,9 @@
       "wire_arguments": {
         "date_on_target": null,
         "mission_guid": "MISSION-1",
+        "replace_flight_guids": [
+          "EXISTING-FLIGHT-1"
+        ],
         "side_guid": "SIDE-1",
         "takeoff_date": "2026/07/16",
         "takeoff_time": "10:00:00",
@@ -4640,6 +5347,106 @@
     },
     {
       "caller_arguments": {
+        "object_kind": "reference_point",
+        "side_guid": "S1",
+        "target_guid": "RP1"
+      },
+      "id": "editor_object.get:valid",
+      "invariant_id": null,
+      "operation": "editor_object.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "object_kind": "reference_point",
+        "side_guid": "S1",
+        "target_guid": "RP1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "object_kind": "reference_point",
+        "side_guid": "S1",
+        "target_guid": "RP1"
+      },
+      "id": "editor_object.get:invalid-extra",
+      "invariant_id": null,
+      "operation": "editor_object.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "object_kind": "reference_point",
+        "side_guid": "S1",
+        "target_guid": "RP1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "object_kind": "reference_point",
+        "side_guid": "S1",
+        "target_guid": "RP1"
+      },
+      "id": "editor_object.delete:valid",
+      "invariant_id": null,
+      "operation": "editor_object.delete",
+      "surface": "registry-wire",
+      "trusted_enrichment": {
+        "confirmation_proof": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "valid": true,
+      "wire_arguments": {
+        "confirmation_proof": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "object_kind": "reference_point",
+        "side_guid": "S1",
+        "target_guid": "RP1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "object_kind": "reference_point",
+        "side_guid": "S1",
+        "target_guid": "RP1"
+      },
+      "id": "editor_object.delete:invalid-extra",
+      "invariant_id": null,
+      "operation": "editor_object.delete",
+      "surface": "registry-wire",
+      "trusted_enrichment": {
+        "confirmation_proof": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "confirmation_proof": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "object_kind": "reference_point",
+        "side_guid": "S1",
+        "target_guid": "RP1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "object_kind": "reference_point",
+        "side_guid": "S1",
+        "target_guid": "RP1"
+      },
+      "id": "editor_object.delete:invalid-invariant-1",
+      "invariant_id": "trusted_confirmation",
+      "operation": "editor_object.delete",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "object_kind": "reference_point",
+        "side_guid": "S1",
+        "target_guid": "RP1"
+      }
+    },
+    {
+      "caller_arguments": {
         "unit_guid": "UNIT-1"
       },
       "id": "unit.delete:valid",
@@ -5733,5 +6540,5 @@
       }
     }
   ],
-  "manifest_sha256": "7733ae76ba4f1c3c1ae54c0306a9a1cd672baba5297d0febfd4c0e4422e778c8"
+  "manifest_sha256": "ac3db47c20e6728cea94a37045e5e97837486760e959865517ea5e4e3f82ebb5"
 }

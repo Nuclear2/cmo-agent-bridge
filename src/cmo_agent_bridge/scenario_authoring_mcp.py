@@ -23,6 +23,8 @@ from cmo_agent_bridge.errors import BridgeError
 from cmo_agent_bridge.operations.models import (
     DeleteResult,
     DestructivePreviewResult,
+    EditorObjectKind,
+    EditorTargetResult,
 )
 from cmo_agent_bridge.operations.scenario_authoring import (
     AuthoringDataResult,
@@ -780,6 +782,73 @@ def register_scenario_authoring_tools(
             "action, or remove it."
         ),
         annotations=_mixed_destructive_annotations(),
+        structured_output=True,
+    )
+
+    async def editor_object_get(
+        side_guid: Annotated[str, Field(min_length=1)],
+        object_kind: EditorObjectKind,
+        target_guid: Annotated[str, Field(min_length=1)],
+    ) -> EditorTargetResult:
+        return await _invoke(
+            application,
+            "editor_object.get",
+            {"side_guid": side_guid, "object_kind": object_kind, "target_guid": target_guid},
+            EditorTargetResult,
+        )
+
+    server.add_tool(
+        editor_object_get,
+        name="cmo_editor_object_get",
+        title="Resolve an editor object",
+        description="Check an exact side, reference point or zone GUID. For a side use its GUID twice.",
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def editor_object_delete_preview(
+        side_guid: Annotated[str, Field(min_length=1)],
+        object_kind: EditorObjectKind,
+        target_guid: Annotated[str, Field(min_length=1)],
+    ) -> DestructivePreviewResult:
+        return await _invoke(
+            application,
+            "editor_object.delete",
+            {"side_guid": side_guid, "object_kind": object_kind, "target_guid": target_guid},
+            DestructivePreviewResult,
+        )
+
+    server.add_tool(
+        editor_object_delete_preview,
+        name="cmo_editor_object_delete_preview",
+        title="Preview editor object deletion",
+        description="Editor only. Resolve an exact side, point or zone and issue a short-lived "
+        "preview token. For a side, use its GUID twice. Removing it also deletes units and contacts.",
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def editor_object_delete_confirm(
+        side_guid: Annotated[str, Field(min_length=1)],
+        object_kind: EditorObjectKind,
+        target_guid: Annotated[str, Field(min_length=1)],
+        confirmation_token: Annotated[str, Field(min_length=1)],
+    ) -> DeleteResult:
+        return await _invoke(
+            application,
+            "editor_object.delete",
+            {"side_guid": side_guid, "object_kind": object_kind, "target_guid": target_guid},
+            DeleteResult,
+            confirmation_token=confirmation_token,
+        )
+
+    server.add_tool(
+        editor_object_delete_confirm,
+        name="cmo_editor_object_delete_confirm",
+        title="Confirm editor object deletion",
+        description="Editor only. After explicit authorization confirm the identical previewed "
+        "side, reference point or zone. Permanent; deleting a side also removes its units and contacts.",
+        annotations=_destructive_annotations(),
         structured_output=True,
     )
 

@@ -4,7 +4,7 @@ Use this reference when the plugin or Skill is installed but the MCP tools are a
 `cmo_bridge_diagnose` reports incomplete setup, `cmo_bridge_status` times out, or either bridge event
 must be mounted or repaired.
 
-`v0.8.0` is a Preview GitHub pre-release. Start with a saved scenario copy and do not assume
+`v0.9.0` is a Preview GitHub pre-release. Start with a saved scenario copy and do not assume
 compatibility with an unverified CMO build.
 
 ## Identify the failed layer
@@ -89,11 +89,15 @@ in the same MCP session; no restart or manual `serve` process is needed.
 
 After prepare, apply the ended-run/report-only exception above first. For a run still in play,
 call `cmo_time_get_state`. If CMO is running, call `cmo_bridge_status` without
-changing compression. If it is paused, call `cmo_simulation_pulse(handshake=true)`; the pulse forces
-1x only long enough to complete the handshake and restores the pause. Either successful path creates
-the process/runtime/scenario session binding that durable mutation submission requires. Once that
-binding exists, CMO may be paused while independent mutations are enqueued. Do not accept a stale
-binding after the process or loaded scenario changes; establish the new binding explicitly.
+changing compression. If a pulse is authorized, use `cmo_simulation_pulse(handshake=true)`
+at a pause and verify `final_pause_verified` and `prior_rate_restored`. Either successful
+handshake establishes the binding needed to enqueue ordinary writes, even during a pause.
+
+On `SCENARIO_CHANGED`, confirm that the newly observed lineage is the user's intended scenario
+and check pending work. Only then pass that exact `observed_lineage_id` as `accept_lineage_id`
+to `cmo_bridge_status` (running) or the next authorized handshake pulse (paused). Never accept
+a lineage just to clear an error. Reloading even the same file can reset Lua's session. Recheck
+the player, objective and live GUIDs; do not automatically replay commands from a prior run.
 
 ## Recover when the MCP tools are absent
 
@@ -107,7 +111,7 @@ permissions block the command.
 Get-Command uv, uvx
 uv --version
 
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.8.0/cmo_agent_bridge-0.8.0-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.9.0/cmo_agent_bridge-0.9.0-py3-none-any.whl"
 uvx --python 3.12 --from $wheel cmo-bridge version
 ```
 
@@ -219,35 +223,21 @@ gameplay events, or substituting arbitrary Lua. Use the current prepare/diagnose
 return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 ```
 
-1. Call `cmo_event_list(level=1)` to locate `ScenEnded` candidates, then
-   `cmo_event_get(event_id_or_name=<candidate GUID>, level=0)` only for likely end-hook events.
-   Reuse an existing dedicated hook regardless of its name: active, non-repeatable, probability
-   100, no conditions, one `ScenEnded` trigger and only the fixed Lua action above. Ignore harmless
-   whitespace, quote style or an optional `return`; a name alone does not identify the hook.
-2. If absent, create a separate inactive event plus its trigger and action using the examples
-   below. Use unique names such as `CAB End Capture`, `CAB End Trigger`, `CAB End Action`.
-   Do not use names containing `CMOAgentBridge` or `CMO Agent Bridge`: the runtime reserves those
-   object names. The release-owned script path itself is unchanged.
-3. Resolve each creation receipt to `completed` and retain the returned GUIDs before linking.
-   Read back the inactive event and its wiring, activate it, then verify the active configuration.
-   Follow the existing queue and time-error recovery rules; a timeout is not a reason to create
-   the objects again. If an existing hook is disabled, mixed with gameplay logic, has different
-   Lua, or duplicates another hook, report it without silently rewriting it or adding duplicates.
-4. Report whether the hook was reused, created or remains unavailable. Leave command polling
-   unchanged. Do not manually run capture or end the scenario to verify setup, and do not save or
-   overwrite the scenario. The player can save a copy if they want the hook to survive reload.
+Use `cmo_end_capture_ensure()` **once**. This single queued operation checks and, only
+if missing, builds the fixed hook inactive, links by returned IDs, enables it, and verifies
+the result. It never replaces the polling event. Resolve the receipt with `cmo_request_wait`
+or `cmo_request_get`; a completed request alone does not mean the hook is ready.
 
-Tool arguments (replace example names if occupied and placeholders with completed result GUIDs):
+- Require `verified=true` with `status=existing` or `created`; keep the event GUID.
+- If a hook is conflicting, disabled, partial, duplicated, or cannot be read back, report
+  the returned detail and the gap in automatic postgame coverage. Do not keep creating
+  events or modifying a scenario author's logic. Use the manual two-event procedure on a
+  copy if the user wants repair. Ordinary polling is independent.
+- A stopped clock can leave this operation queued. Inspect time state and the **same**
+  request ID before planning another run window. Do not enqueue a second copy.
+- If the tool is missing, check the plugin/runtime version. Do not substitute a sequence
+  of arbitrary event-component writes in live player mode.
 
-| Tool | Arguments |
-|---|---|
-| `cmo_event_set` | `{"mode":"add","event_id_or_name":"CAB End Capture","active":false,"shown":false,"repeatable":false,"probability":100}` |
-| `cmo_event_component_set` | `{"kind":"trigger","mode":"add","component_id_or_name":"CAB End Trigger","component_type":"ScenEnded"}` |
-| `cmo_event_component_set` | `{"kind":"action","mode":"add","component_id_or_name":"CAB End Action","component_type":"LuaScript","parameters":{"ScriptText":"return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')"}}` |
-| `cmo_event_component_link` | `{"kind":"trigger","mode":"add","event_id_or_name":"<event GUID>","component_id_or_name":"<trigger GUID>"}` |
-| `cmo_event_component_link` | `{"kind":"action","mode":"add","event_id_or_name":"<event GUID>","component_id_or_name":"<action GUID>"}` |
-| `cmo_event_get` | `{"event_id_or_name":"<event GUID>","level":0}` |
-| `cmo_event_set` | `{"mode":"update","event_id_or_name":"<event GUID>","active":true}` |
 
 ## Verify connection and end capture
 
@@ -255,20 +245,21 @@ After diagnose reports ready, use the running `cmo_bridge_status` or paused
 `cmo_simulation_pulse(handshake=true)` path above. A successful result reports the CMO build,
 runtime tag, and scenario lineage and establishes the mutation queue's session binding.
 
-On a disposable scenario copy, verify natural expiry and an authored end action separately. After
-termination, call `cmo_scenario_end_report_get()` without resuming time. Require a report matched to
-that handshake session; no record means unavailable, not zero losses or proof that CMO is running.
-In the Build 1868 natural-expiry smoke test, the capture ran only after the player clicked **OK**
-on the **Scenario End** notice. If that notice is present, request acknowledgement before checking
-again. Do not resume time or re-handshake to clear it; automatic dialog dismissal is not provided.
+Test natural expiry and an authored end action separately on a disposable copy. After termination
+call `cmo_scenario_end_report_get()` without resuming time. Match the report to the prior run.
+On Build 1868 (natural expiry) and 1900.27 (natural expiry and explicit EndScenario), the
+capture was unavailable until **OK** on the **Scenario End** notice. If seen, acknowledge
+when authorized or ask the user, then read once more. Do not resume or re-handshake; the
+bridge does not dismiss dialogs.
 The result explicitly reports `binding_basis=last_successful_handshake` and
 `live_scenario_identity_verified=false`: it is not a live loaded-scenario detector. Do not perform
 a new post-end handshake to read the old report. A deliberate reload/change requires the normal
 new-scenario binding workflow before subsequent operation.
 The report's `finality=scenario_end_event_snapshot` does not guarantee that other end-event actions
-have finished. Compare its loss, expenditure, and score data with Player Evaluation when exact
-final totals matter, especially when the scenario has other `ScenEnded` actions. Also test a
-zero-survivor end and save/reload; do not insert a fake unit just to make capture succeed.
+have finished. Check **Player Evaluation → Scoring Log** if exact totals matter. In one
+1900.27 test the snapshot and Evaluation both showed 7, while Scoring Log recorded 0 → 7 → 24
+after another end event. Distinguish those values; do not infer unobserved awards. Test on
+a disposable copy and do not insert a fake unit just to make capture succeed.
 
 Use registered MCP tools for normal Agent operation. Direct CLI `invoke` is a smoke-test or recovery
 fallback, not a way to bypass the MCP pause gate. It performs the same synchronous Lua polling: if

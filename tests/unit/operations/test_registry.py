@@ -55,6 +55,23 @@ EXPECTED_NAMES = {
     "bridge.status",
     "bridge.reconcile",
     "scenario.get",
+    "unit.editor.get",
+    "unit.initial.set",
+    "unit.host",
+    "formation.get",
+    "formation.set",
+    "mission.flight_waypoint.edit",
+    "zone.list",
+    "zone.add",
+    "zone.update",
+    "editor.fields.get",
+    "operation.get",
+    "operation.set",
+    "mission.planner.set",
+    "unit.mission_queue.get",
+    "unit.mission_queue.set",
+    "situation.get",
+    "end_capture.ensure",
     "scenario.time_compression.set",
     "side.list",
     "side.losses.get",
@@ -107,6 +124,8 @@ EXPECTED_NAMES = {
     "emcon.set",
     "special_action.execute",
     "unit.delete",
+    "editor_object.get",
+    "editor_object.delete",
     "mission.delete",
     "lua.call",
     "compat.probe.step",
@@ -130,14 +149,15 @@ def test_operation_kind_values_are_stable() -> None:
 
 
 def test_registry_surface_is_locked(registry: OperationRegistry) -> None:
-    assert len(registry) == 62
+    assert len(registry) == 81
     assert registry.names == EXPECTED_NAMES
-    assert registry.count(target="cmo") == 58
+    assert registry.count(target="cmo") == 77
     assert registry.count(target="local") == 4
-    assert registry.count(expose_mcp=True) == 54
+    assert registry.count(expose_mcp=True) == 72
     assert registry.hidden_names == {
         "bridge.reconcile",
         "unit.delete",
+        "editor_object.delete",
         "mission.delete",
         "compat.probe.step",
         "bridge.prepare",
@@ -1676,5 +1696,5 @@ def test_generated_manifest_is_canonical_and_complete() -> None:
         raw, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
     ).encode()
     assert MANIFEST_SHA256 == hashlib.sha256(canonical).hexdigest()
-    assert len(OPERATIONS) == 62
+    assert len(OPERATIONS) == 81
     assert {entry["name"] for entry in OPERATIONS} == EXPECTED_NAMES

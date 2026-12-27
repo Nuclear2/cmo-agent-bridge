@@ -145,11 +145,11 @@ For any error from `cmo_time_get_state`, `cmo_time_set`, or `cmo_simulation_puls
 
 Read only what can affect the next decision:
 
-1. Use `cmo_scenario_get` for scenario time, duration, database, current high-level state, and
-   `player_side_guid`.
-2. Page through `cmo_side_list`, match `player_side_guid` while ignoring only case and surrounding
-   braces, and report the matched side's exact name and returned GUID. If it is null or cannot be
-   matched uniquely, stop live mutations instead of inferring a side.
+1. For an opening picture, use `cmo_situation_get` to sample the player's side, clock, score,
+   forces, contacts, missions and reference points in one poll. Check `truncated` and `unavailable`.
+2. Match `scenario.player_side_guid` to `player.guid`, using the exact returned name and GUID.
+   For a narrow query or fallback use `cmo_scenario_get` and paged `cmo_side_list` (ignore case
+   and surrounding braces only). If not uniquely resolved, stop player writes.
 3. Call `cmo_scenario_context_get`. Read both the scenario description and current-side briefing,
    then record the assigned mission, desired end state, deadlines, ROE, constraints, known
    situation, and victory thresholds before choosing forces or missions. The tool deliberately
@@ -380,10 +380,9 @@ age, uncertainty, own noise, sensor geometry, and the datum created by weapons o
 
 ## Plan advanced synchronized air missions
 
-Relative mission geometry, task pools/packages, mission flight plans with takeoff/TOT scheduling,
-and mission-level AAR planning are `CURRENT`. Use them as one synchronized architecture while
-keeping operation-planner phases, automatic multi-mission queues, and waypoint mutation outside
-the claimed result.
+Use the [operation planner and flight tools](tool-catalog.md#operation-planner-and-flight-tools)
+alongside relative geometry, task pools, packages and refueling policy. Separate what CMO can
+enforce from decisions still requiring player judgment.
 
 ### Design the package
 
@@ -418,25 +417,30 @@ the claimed result.
 - Create each child with `category="package"` and that exact `parent_task_pool_guid`. Keep every
   child inactive while assembling geometry, targets, timing, doctrine, support, and assignments.
 - Read the pool and children back; verify each package's parent and the pool's package GUID list.
-- Assign units only through the current ordinary assignment contract. The bridge does not expose
-  `AllowMultiMission` or a deterministic assignment queue, so do not promise dynamic reassignment
-  of one unit across several package missions.
-- Use explicit decision gates or author-created events when dependencies must change activation.
-  Operation-planner phase/dependency fields themselves are not current.
+- Use ordinary assignment for one task. When a unit should rotate between tasks, read the unit's
+  existing mission queue, replace it in intended order only if authorized and verify the result.
+  The scheduler decides actual reassignment; queue position is not an execution guarantee.
+- Read `cmo_operation_get`; anchor H/L times with `cmo_operation_set`. Apply prerequisites,
+  phase and priority per mission with `cmo_mission_planner_set`. Re-read the graph after a tick;
+  CMO may recompute phase. Keep non-modeled decisions as explicit checkpoints.
 
 ### TOT and per-flight plans
 
 - Set the inactive mission's geometry, targets, force size, assignments, doctrine, and support
   before generating flights.
+- Call `cmo_mission_flight_plan_list` first. Do not regenerate an existing course to edit its
+  waypoints. For an explicitly requested full rebuild, review [replacement behavior](tool-catalog.md#operation-planner-and-flight-tools).
 - Call `cmo_mission_flight_plan_create` with exactly one schedule form, then wait for completion:
   `date_on_target` plus `time_on_target`, or `takeoff_date` plus `takeoff_time`. Dates use
   `YYYY/MM/DD`; times use `HH:MM:SS`.
 - Call `cmo_mission_flight_plan_list` and inspect the mission timing, every returned flight GUID,
   and its waypoint course. Reconcile launch sequence and support timing across all package
   elements before activation.
-- Treat the generated course as read-only through the current MCP surface. Waypoint
-  insert/update/delete and timing refresh are not implemented; if route changes invalidate the
-  plan, regenerate safely or report the need for author/manual intervention.
+- Stop on `flights_removed` and report removed IDs. If generation reports
+  `no_new_flights`, the schedule may still have changed. Inspect assignment,
+  readiness and mission settings. Never treat a stored time as an actual flight or loop on create.
+- For an existing flight, re-list before indexed `cmo_mission_flight_waypoint_edit`; re-list again
+  after every edit and check route order, timing and support before proceeding.
 - Observe actual launch, transit, station/target timing, abort, and recovery. A stored TOT is a
   plan, not evidence that all elements achieved it.
 
@@ -451,9 +455,8 @@ the claimed result.
 - Build branches for delayed launch, missing tanker, tanker loss, queue saturation, receiver bingo,
   diversion, and abort. Verify behavior after time advances and after save/reload.
 
-These current primitives support a substantially richer ATO-style workflow, but they do not expose
-operation-planner phase/dependency graphs, automatic multi-mission assignment, or generated-flight
-waypoint mutation. State those boundaries explicitly when they affect feasibility.
+Use the resulting schedule as a baseline. Revisit it if a prerequisite fails, a flight does not
+materialize, or actual availability changes.
 
 ## Use existing special actions
 

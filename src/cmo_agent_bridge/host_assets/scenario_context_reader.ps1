@@ -5,8 +5,11 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ScenarioPath,
 
-    [Parameter(Mandatory = $true)]
-    [string]$PlayerSideGuid
+    [string]$PlayerSideGuid,
+    [switch]$SavedSnapshot,
+    [int]$Offset = 0,
+    [int]$Limit = 100,
+    [string]$Section = 'all'
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,7 +21,169 @@ function Write-JsonResult {
         [object]$Value
     )
 
-    [Console]::Out.Write(($Value | ConvertTo-Json -Compress -Depth 4))
+    [Console]::Out.Write(($Value | ConvertTo-Json -Compress -Depth 10))
+}
+
+function Field($Node, $Key) {
+    $child = $Node.SelectSingleNode($Key)
+    if ($null -ne $child) { return $child.InnerText.Trim() }
+    return ''
+}
+
+function Number($Node, $Key) {
+    $value = Field $Node $Key
+    if ($value -ne '') {
+        return [double]::Parse($value, [Globalization.CultureInfo]::InvariantCulture)
+    }
+    return $null
+}
+
+function Point($Node) {
+    return [ordered]@{
+        guid = Field $Node 'ID'
+        name = Field $Node 'Name'
+        latitude = Number $Node 'Lat'
+        longitude = Number $Node 'Lon'
+    }
+}
+
+function DateText($Value) {
+    if ($Value -ne '') { return [datetime]::FromBinary([long]$Value).ToString('s') }
+    return $null
+}
+
+function Flag($Node, $Key) {
+    switch (Field $Node $Key) {
+        'true' { return $true }
+        'false' { return $false }
+        '1' { return $true }
+        '0' { return $false }
+    }
+    return $null
+}
+
+function SavedIds($Node, $Key) {
+    $list = $Node.SelectSingleNode($Key)
+    if ($null -ne $list) {
+        $ids = New-Object Collections.Generic.List[string]
+        foreach ($entry in $list.ChildNodes) {
+            if ($entry.InnerText.Trim()) { $ids.Add($entry.InnerText.Trim()) }
+        }
+        return ,$ids.ToArray()
+    }
+    return $null
+}
+
+function SavedOperation($Side) {
+    $op = $Side.SelectSingleNode('Operation')
+    if ($null -eq $op) { return $null }
+    $h = Field $op 'HHourMissionTime'
+    $l = Field $op 'LHourMissionTime'
+    # Windows PowerShell serializes an empty pipeline as {} instead of null.
+    $hTime = $null
+    $lTime = $null
+    if ($h -and $h -ne '0') { $hTime = DateText $h }
+    if ($l -and $l -ne '0') { $lTime = DateText $l }
+    return [ordered]@{
+        h_hour = $hTime
+        l_hour = $lTime
+        h_hour_mission_guid = Field $op 'HHourMissionID'
+        l_hour_mission_guid = Field $op 'LHourMissionID'
+        relative = Flag $op 'H_LHourAreRelative'
+    }
+}
+
+function SavedData($Root, $Side) {
+    $units = New-Object Collections.Generic.List[object]
+    $points = New-Object Collections.Generic.List[object]
+    $missions = New-Object Collections.Generic.List[object]
+    $byId = @{}
+    $sideId = Field $Side 'ID'
+    $sideName = Field $Side 'Name'
+    $unitCount = 0
+    $missionCount = 0
+    $pointCount = 0
+    foreach ($node in $Root.SelectNodes('ActiveUnits/*')) {
+        $owner = Field $node 'Side'
+        if (!$owner -or ($owner -ne $sideId -and $owner -ne $sideName)) { continue }
+        $unitCount++
+        if ($Section -notin 'all','units' -or $unitCount -le $Offset -or $units.Count -ge $Limit) { continue }
+        $units.Add([ordered]@{
+            guid = Field $node 'ID'
+            name = Field $node 'Name'
+            kind = $node.LocalName
+            dbid = Field $node 'DBID'
+            latitude = Number $node 'Lat'
+            longitude = Number $node 'Lon'
+            mission_guid = Field $node 'AssignedMission'
+            allow_multi_mission = Flag $node 'AllowMultiMission'
+            mission_queue = SavedIds $node 'AssignedMissionsQueue'
+        })
+    }
+    foreach ($node in $Side.SelectNodes('ReferencePoints/RPoint')) {
+        $pointCount++
+        $point = Point $node
+        if ($point.guid) { $byId[$point.guid] = $point }
+        if ($Section -in 'all','points' -and $pointCount -gt $Offset -and $points.Count -lt $Limit) {
+            $points.Add($point)
+        }
+    }
+    foreach ($node in $Side.SelectNodes('Missions/*')) {
+        $missionCount++
+        if ($Section -notin 'all','missions' -or $missionCount -le $Offset -or $missions.Count -ge $Limit) { continue }
+        $paths = New-Object Collections.Generic.List[object]
+        foreach ($area in $node.SelectNodes('*[RPoint]')) {
+            $vertices = New-Object Collections.Generic.List[object]
+            foreach ($rp in $area.SelectNodes('RPoint')) {
+                $key = Field $rp 'ID'
+                if ($key -and $byId.ContainsKey($key)) { $vertices.Add($byId[$key]) }
+                else { $vertices.Add((Point $rp)) }
+            }
+            $paths.Add([ordered]@{kind = $area.LocalName; points = $vertices.ToArray()})
+        }
+        $flights = New-Object Collections.Generic.List[object]
+        foreach ($flight in $node.SelectNodes('FlightList/Flight')) {
+            $flights.Add([ordered]@{
+                guid = Field $flight 'ID'
+                callsign = Field $flight 'Callsign'
+                waypoints = @($flight.SelectNodes('FlightPlan/WPoint') | ForEach-Object { Point $_ })
+            })
+        }
+        $missions.Add([ordered]@{
+            guid = Field $node 'ID'
+            name = Field $node 'Name'
+            kind = $node.LocalName
+            paths = $paths.ToArray()
+            operation_name = Field $node 'OperationName'
+            priority_weight = Number $node 'PriorityWeight'
+            after_mission_guids = SavedIds $node 'MissionStartTrigger_MissionCompleted'
+            prerequisites_enabled = Flag $node 'MissionStartTrigger_MissionCompleted_Enabled'
+            start_offset_seconds = Number $node 'MissionStartTrigger_Time'
+            start_time_enabled = Flag $node 'MissionStartTrigger_Time_Enabled'
+            complete_after_seconds = Number $node 'MissionCompletedTrigger_ElapsedTime'
+            completion_enabled = Flag $node 'MissionCompletedTrigger_ElapsedTime_Enabled'
+            use_flight_plan = Flag $node 'UseFlightplan'
+            flights = $flights.ToArray()
+        })
+    }
+    $duration = Field $Root 'Duration'
+    $durationSeconds = $null
+    if ($duration) { $durationSeconds = [TimeSpan]::FromTicks([long]$duration).TotalSeconds }
+    return [ordered]@{
+        scenario_guid = Field $Root 'ObjectID'
+        title = Field $Root 'Title'
+        saved_time = DateText (Field $Root 'Time')
+        start_time = DateText (Field $Root 'StartTime')
+        duration_seconds = $durationSeconds
+        'database' = Field $Root 'DBUsed'
+        unit_count = $unitCount
+        point_count = $pointCount
+        mission_count = $missionCount
+        operation = SavedOperation $Side
+        units = $units.ToArray()
+        points = $points.ToArray()
+        missions = $missions.ToArray()
+    }
 }
 
 try {
@@ -34,10 +199,16 @@ try {
 
     $assembly = [Reflection.Assembly]::LoadFrom($commandAssemblyPath)
     $containerType = $assembly.GetType("Command_Core.ScenContainer", $true)
-    $container = $containerType::LoadFromFile($ScenarioPath)
+    # LoadFromFile opens some Workshop files for writing. This path only needs read access.
+    $serializer = [System.Xml.Serialization.XmlSerializer]::new(
+        $containerType, [System.Xml.Serialization.XmlRootAttribute]::new('ScenContainer')
+    )
+    $stream = [IO.File]::OpenRead($ScenarioPath)
+    try { $container = $serializer.Deserialize($stream) } finally { $stream.Dispose() }
     $scenarioXml = [string]$container.GetScenarioObject_AsXML()
 
     $document = New-Object System.Xml.XmlDocument
+    $document.XmlResolver = $null
     $document.PreserveWhitespace = $true
     $document.LoadXml($scenarioXml)
     $root = $document.DocumentElement
@@ -45,25 +216,32 @@ try {
         throw "The scenario XML has an unsupported root element."
     }
 
+    if ($SavedSnapshot) {
+        $PlayerSideGuid = Field $root 'CurrentSide'
+        if (!$PlayerSideGuid) { throw "No saved player side (CurrentSide) in this scenario." }
+    }
     $matchingNodes = New-Object System.Collections.Generic.List[System.Xml.XmlNode]
     foreach ($node in $root.SelectNodes("Sides/Side")) {
         $idNode = $node.SelectSingleNode("ID")
         if (
             $null -ne $idNode -and
-            [string]::Equals(
+            ([string]::Equals(
                 $idNode.InnerText.Trim(),
                 $PlayerSideGuid.Trim(),
                 [StringComparison]::OrdinalIgnoreCase
-            )
+            ) -or ($SavedSnapshot -and (Field $node 'Name') -eq $PlayerSideGuid))
         ) {
             $matchingNodes.Add($node)
         }
     }
     if ($matchingNodes.Count -ne 1) {
-        throw "The live player side GUID did not identify exactly one side in the scenario file."
+        throw "The player side did not identify exactly one side in the scenario file."
     }
 
-    # Deserialize only the live player's side. Other-side briefings remain inaccessible.
+    # Only deserialize the selected player's side. Keep the original node for ordered paths.
+    $originalSide = $matchingNodes[0]
+    $PlayerSideGuid = Field $originalSide 'ID'
+    if (!$PlayerSideGuid) { throw "The selected side has no ID." }
     $scenarioType = $assembly.GetType("Command_Core.Scenario", $true)
     $scenario = [Activator]::CreateInstance($scenarioType)
     $scenarioObjectType = $assembly.GetType("Command_Core.ScenarioObject", $true)
@@ -84,7 +262,7 @@ try {
         throw "CMO could not deserialize the live player's side briefing."
     }
 
-    Write-JsonResult ([ordered]@{
+    $reply = [ordered]@{
         ok = $true
         scenario_description = [string]$container.ScenDescription
         player_side_guid = $PlayerSideGuid.Trim()
@@ -97,7 +275,9 @@ try {
             minor_victory = [int]$selectedSide.Scoring_MinorVictory
             major_victory = [int]$selectedSide.Scoring_MajorVictory
         }
-    })
+    }
+    if ($SavedSnapshot) { $reply.snapshot = SavedData $root $originalSide }
+    Write-JsonResult $reply
 }
 catch {
     Write-JsonResult ([ordered]@{

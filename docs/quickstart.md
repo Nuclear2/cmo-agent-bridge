@@ -3,12 +3,12 @@
 本页用于把已经安装好的 bridge 跑通。完整安装和跨框架配置见
 [installation.md](installation.md)。
 
-`v0.8.0` 是 Preview / GitHub Pre-release。请在想定副本上完成首次验证。
+`v0.9.0` 是 Preview / GitHub Pre-release。请在想定副本上完成首次验证。
 
 ## 1. 安装固定版本
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.8.0/cmo_agent_bridge-0.8.0-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.9.0/cmo_agent_bridge-0.9.0-py3-none-any.whl"
 uv tool install --python 3.12 $wheel
 uv tool update-shell
 ```
@@ -18,6 +18,24 @@ uv tool update-shell
 ```powershell
 cmo-bridge --help
 ```
+
+### 只想先看开局？
+
+如果已经安装了 CMO，读档不需要启动游戏、部署 Lua 或挂载事件。把下面的路径换成你的文件：
+
+```powershell
+$game = "D:\Program Files (x86)\Steam\steamapps\common\Command - Modern Operations"
+$file = "D:\Scenarios\Example.scen"
+cmo-bridge scenario-file $file --game-root $game --section overview
+cmo-bridge scenario-file $file --game-root $game --section missions --limit 25
+```
+
+Agent 对应工具是 `cmo_scenario_file_get`，指定绝对路径 `scenario_path` 和可选的 `game_root`。
+`all`（默认）或 `overview` 第一页带想定介绍和玩家方简报；`units`、`points`、`missions`
+分别读取己方单位、参考点和任务。用从 0 开始的 `offset` 翻页，`limit` 默认 100、最大 500。
+留意 `warnings`，特别是简报引用的 HTML 是否随想定一起复制了。
+
+读档可以拟计划。要看当前接触、核对未保存的变化或真正下达指令，继续下面的步骤。
 
 ## 2. 部署 CMO 侧 Lua
 
@@ -50,9 +68,10 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 ```
 
 把每组 trigger/action 分别关联到自己的 event。需要保留配置时，由玩家另存想定副本。
-`prepare` 只部署脚本，不创建事件。连接成功后，Agent 会在已有的首次态势读取窗口内检查、补挂
-终局事件；玩家确认两个事件已挂好时跳过检查。这个过程需要时间流动，不另增反复释放时间的
-检查步骤，也不自动保存。只读任务不补挂；连接失败仍走原有诊断和恢复流程。
+`prepare` 只部署脚本，不创建事件。只挂了轮询时，在正常推演的首次态势读取窗口内调用一次
+`cmo_end_capture_ensure()`，用原请求 ID 查结果。只有 `verified=true` 且状态为 `existing`
+或 `created`，才确认挂载完成。已确认两个事件齐全、只读、禁止改动、已结束的场次都跳过这一步。
+遇到冲突先检查配置，不反复创建或自动保存。连接失败仍按安装文档检查轮询与时间状态。
 不要合并两个 event，也不要手动运行结束记录 action。详见[安装文档](installation.md)。
 
 暂停时 Regular Time 不触发；普通写操作可以先进入本地持久队列。使用 MCP 时，Agent 会先读取
@@ -158,10 +177,10 @@ CLI 只用于安装、诊断和人工测试；Agent 正常工作应调用 `cmo_*
 最后成功握手场次的独立结束快照，不实时检查当前加载想定；缺失时明确返回 unavailable。结束后不要
 为读报告再次握手；换想定则按正常接入流程重新绑定。其
 `finality=scenario_end_event_snapshot` 不保证其他结束动作的加分/损失变更已经完成，因此精确
-最终评价需要与 Player Evaluation 核对。预结束读取和 paused 状态均不能当成最终报告或结束证明。
+最终评价需要与 Player Evaluation 和 Scoring Log 一并核对。暂停本身不是结束证明。
 
-如果画面停在 **Scenario End** 通知且报告暂不可用，请玩家先点 **OK**，再读取报告。Build 1868
-实测在此确认之后才运行结束事件；不要为此释放时间、重新握手或循环重试。
+如果画面停在 **Scenario End** 通知且报告暂不可用，请玩家先点 **OK**，再读取报告。
+Build 1900.27 的自然到时和事件结束测试都要先确认通知；不要为此释放时间、重新握手或循环重试。
 
 ## 一个安全的首次任务
 

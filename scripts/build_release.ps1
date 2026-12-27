@@ -184,6 +184,13 @@ try {
         if ($dispatcherEntries.Count -ne 1) {
             throw "Release wheel must contain exactly one packaged Lua dispatcher template."
         }
+        $planningEntries = @(
+            $wheelArchive.Entries |
+                Where-Object FullName -eq 'cmo_agent_bridge/runtime_assets/planning.lua.tmpl'
+        )
+        if ($planningEntries.Count -ne 1) {
+            throw "Release wheel must contain the Operation Planner Lua fragment."
+        }
     }
     finally {
         $wheelArchive.Dispose()

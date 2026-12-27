@@ -1,0 +1,628 @@
+-- Included inside dispatcher.lua. Edit functions validate all selectors before
+-- returning a closure; the dispatcher claims a delivery only after this preflight.
+BRIDGE.planning_reads = {}
+BRIDGE.planning_edits = {}
+function BRIDGE.register_planning()
+local reads, edits = BRIDGE.planning_reads, BRIDGE.planning_edits
+local function present(value)
+    return value ~= nil and value ~= Json.null
+end
+
+local function field(wrapper, key)
+    return safe_get(wrapper, {key})
+end
+
+local function id(value)
+    if type(value) == "string" then return value end
+    return object_guid(value)
+end
+
+local function ids(value)
+    if not present(value) then return Json.null end
+    local result = Json.array()
+    for _, ref in ipairs(collect_ordered(value)) do
+        local guid = id(ref)
+        if guid == "" then return Json.null end
+        result[#result + 1] = guid
+    end
+    return result
+end
+
+local function same(left, right)
+    if left == right then return true end
+    if type(left) ~= "table" or type(right) ~= "table"
+        or left == Json.null or right == Json.null or #left ~= #right then return false end
+    for i, v in ipairs(left) do if right[i] ~= v then return false end end
+    return true
+end
+
+local function report(status, detail, key, observed)
+    local result = Json.object({status=status, detail=detail, verified=status=="verified"})
+    if key and observed then result[key] = observed end
+    return result
+end
+
+local function require_mission(side, guid)
+    local mission = ScenEdit_GetMission(side, guid)
+    assert(mission and object_guid(mission) == guid, "Mission not found on chosen side: " .. guid)
+    return mission
+end
+
+local function unit_for(guid)
+    local unit = read_unit_by_guid(guid, "Unit lookup")
+    assert(unit and object_guid(unit) == guid, "Unit identity mismatch")
+    return unit
+end
+
+local phase_values = {auto=0, completed=10, active=20, on_hold=30, none=9999}
+local function phase_name(raw)
+    local number = nullable_enum_integer(raw)
+    local text = lower_text(raw):gsub("[^a-z]", "")
+    for name, value in pairs(phase_values) do
+        if value == number or name:gsub("_", "") == text then return name end
+    end
+    return nullable_text(raw)
+end
+
+local function operator(raw)
+    if not present(raw) then return Json.null end
+    return boolean_or(raw, false) and "and" or "or"
+end
+
+local function clock(raw)
+    if not present(raw) then return Json.null end
+    local text = tostring(raw)
+    local y,m,d,h,n,s = text:match("^(%d%d%d%d)[/-](%d+)[/-](%d+) (%d+):(%d+):(%d+)$")
+    if not y then return nullable_text(text) end
+    return string.format("%04d/%02d/%02d %02d:%02d:%02d", y,m,d,h,n,s)
+end
+
+-- Field order matters: store a condition before enabling it.
+local mission_fields = {
+    {"operation_name", "OperationName", nullable_text},
+    {"phase", "Phase", phase_name, function(v) return phase_values[v] end},
+    {"priority_weight", "PriorityWeight", nullable_integer},
+    {"start_offset_seconds", "MissionStartTrigger_Time", nullable_integer},
+    {"start_time_enabled", "MissionStartTrigger_Time_Enabled", nullable_boolean},
+    {"after_mission_guids", "MissionStartTrigger_MissionCompleted", ids},
+    {"prerequisites_operator", "MissionStartTrigger_MissionCompleted_Operator",
+        operator, function(v) return v == "and" end},
+    {"prerequisites_enabled", "MissionStartTrigger_MissionCompleted_Enabled", nullable_boolean},
+    {"complete_after_seconds", "MissionCompletedTrigger_ElapsedTime", nullable_integer},
+    {"completion_enabled", "MissionCompletedTrigger_ElapsedTime_Enabled", nullable_boolean},
+}
+local operation_fields = {
+    {"relative", "H_LHourAreRelative", nullable_boolean},
+    {"h_hour", "HHour", clock},
+    {"l_hour", "LHour", clock},
+    {"h_hour_mission_guid", "HHourMission", normalized_object_reference},
+    {"l_hour_mission_guid", "LHourMission", normalized_object_reference},
+}
+local queue_fields = {
+    {"allow_multi_mission", "AllowMultiMission", nullable_boolean},
+    {"mission_guids", "AssignedMissionsQueue", ids},
+}
+
+local function snapshot(target, fields, output)
+    for _, spec in ipairs(fields) do
+        local raw = field(target, spec[2])
+        output[spec[1]] = spec[3](raw)
+    end
+    return Json.object(output)
+end
+
+local function mission_snapshot(mission)
+    return snapshot(mission, mission_fields, {
+        mission_guid=object_guid(mission), name=object_name(mission),
+    })
+end
+
+reads["operation.get"] = function(args)
+    local side = resolve_side(args)
+    local operation = field(side, "Operation")
+    local missions = Json.array()
+    local list = ScenEdit_GetMissions(side_api_selector(args, side))
+    assert(list, "Cannot read side mission list")
+    local size = 0
+    local truncated = false
+    for _, mission in ipairs(collect(list)) do
+        local item = mission_snapshot(mission)
+        size = size + #Json.encode(item) + 1
+        if size > 45000 then truncated=true; break end
+        missions[#missions+1] = item
+    end
+    return snapshot(operation, operation_fields, {
+        available=operation~=nil, side_guid=object_guid(side), missions=missions, truncated=truncated,
+    })
+end
+
+reads["unit.mission_queue.get"] = function(args)
+    return snapshot(unit_for(args.unit_guid), queue_fields, {unit_guid=args.unit_guid})
+end
+
+-- Use the documented public wrapper properties, never private engine objects.
+-- A setter may silently ignore a field. Only the freshly fetched state is authoritative.
+local function edit(target, args, fields, key, observe, overrides)
+    return function()
+        if not target then return report("unsupported", "Wrapper unavailable") end
+        local failed = {}
+        for _, spec in ipairs(fields) do
+            local name, prop = spec[1], spec[2]
+            local v = args[name]
+            if present(v) then
+                if overrides and overrides[name] then v = overrides[name]
+                elseif spec[4] then v = spec[4](v) end
+                local ok = pcall(function() target[prop] = v end)
+                if not ok then failed[#failed+1] = name end
+            end
+        end
+        local ok, after = pcall(observe)
+        if not ok or not after then
+            return report("unverified", "Cannot read back; inspect before retrying")
+        end
+        local differences = {}
+        for _, spec in ipairs(fields) do
+            local name = spec[1]
+            if present(args[name]) and not same(after[name], args[name]) then
+                differences[#differences+1] = name
+            end
+        end
+        if #differences > 0 then
+            local state = #failed == #differences and "unsupported" or "unverified"
+            return report(state, "Not confirmed: " .. table.concat(differences, ", "), key, after)
+        end
+        return report("verified", "Readback matched", key, after)
+    end
+end
+
+edits["operation.set"] = function(args)
+    local side = resolve_side(args)
+    local selector = side_api_selector(args, side)
+    local anchors = {}
+    for _, key in ipairs({"h_hour_mission_guid", "l_hour_mission_guid"}) do
+        if present(args[key]) then anchors[key] = require_mission(selector, args[key]) end
+    end
+    return edit(field(side, "Operation"), args, operation_fields, "operation",
+        function() return reads["operation.get"](args) end, anchors)
+end
+
+edits["mission.planner.set"] = function(args)
+    local side = resolve_side(args)
+    local selector = side_api_selector(args, side)
+    local mission = require_mission(selector, args.mission_guid)
+    if present(args.after_mission_guids) then
+        local seen = {}
+        local function visit(guid)
+            assert(guid ~= args.mission_guid, "Circular mission dependency")
+            if seen[guid] then return end
+            seen[guid] = true
+            local other = require_mission(selector, guid)
+            local parents = ids(field(other, "MissionStartTrigger_MissionCompleted"))
+            if present(parents) then for _, parent in ipairs(parents) do visit(parent) end end
+        end
+        for _, guid in ipairs(args.after_mission_guids) do visit(guid) end
+    end
+    return edit(mission, args, mission_fields, "mission", function()
+        return mission_snapshot(require_mission(selector, args.mission_guid))
+    end)
+end
+
+edits["unit.mission_queue.set"] = function(args)
+    local unit = unit_for(args.unit_guid)
+    local side = field(unit, "side")
+    assert(side, "Unit side unavailable")
+    for _, guid in ipairs(args.mission_guids) do require_mission(side, guid) end
+    return edit(unit, args, queue_fields, "unit",
+        function() return reads["unit.mission_queue.get"](args) end)
+end
+
+local function flight_for(args)
+    local side = resolve_side(args)
+    local mission = require_mission(side_api_selector(args,side), args.mission_guid or args.object_guid)
+    for _, flight in ipairs(collect_ordered(field(mission, "flightlist"))) do
+        if object_guid(flight) == args.flight_guid then return flight end
+    end
+    error("Flight not found in selected mission")
+end
+
+reads["editor.fields.get"] = function(args)
+    local target
+    if args.target == "scenario" then target = VP_GetScenario()
+    elseif args.target == "unit" then target = unit_for(args.object_guid)
+    elseif args.target == "flight" then target = flight_for(args)
+    else
+        local side = resolve_side(args)
+        if args.target == "side" then target = side
+        elseif args.target == "operation" then target = field(side, "Operation")
+        else target = require_mission(side_api_selector(args,side), args.object_guid) end
+    end
+    local descriptors = field(target, "fields")
+    local result = Json.object({target=args.target, supported=descriptors~=nil,
+        fields=Json.array(), truncated=false})
+    local size=0
+    if descriptors then
+        for key, spec in pairs(descriptors) do
+            if type(spec) == "string" and (string.match(key,"^property_") or string.match(key,"^method_")) then
+                size = size + #Json.encode(spec) + 1
+                if size > 45000 then result.truncated=true; break end
+                result.fields[#result.fields+1] = spec
+            end
+        end
+        table.sort(result.fields)
+    end
+    return result
+end
+
+local zone_kinds = {
+    no_navigation={0, "nonavzones", "getnonavzone"},
+    exclusion={1, "exclusionzones", "getexclusionzone"},
+    standard={-925, "standardzones", "getstandardzone"},
+}
+
+local function affected_types(raw)
+    if not present(raw) then return Json.null end
+    local items=Json.array()
+    for _,entry in ipairs(collect(raw)) do
+        items[#items+1]=lower_text(entry)
+    end
+    table.sort(items)
+    return items
+end
+
+local function posture_code(raw)
+    if not present(raw) then return Json.null end
+    local posture={hostile="H",unfriendly="U",neutral="N",friendly="F"}
+    return posture[lower_text(raw)] or nullable_text(raw)
+end
+
+local function zone_record(side, kind, zone)
+    local area = field(zone, "area")
+    return Json.object({
+        guid=object_guid(zone),
+        name=text_or(field(zone, "description"), object_name(zone)),
+        kind=kind,
+        active=nullable_boolean(field(zone,"isactive")),
+        locked=nullable_boolean(field(zone,"locked")),
+        affects=kind~="standard" and affected_types(field(zone,"affects")) or Json.null,
+        mark_as=kind=="exclusion" and posture_code(field(zone,"markas")) or Json.null,
+        point_guids=area and collect_reference_point_guids(side, area) or Json.null,
+    })
+end
+
+local function zone_by_id(side, kind, guid)
+    local method = zone_kinds[kind][3]
+    local zone = side[method](side, guid)
+    assert(zone and object_guid(zone) == guid, "Zone not found for this side and kind")
+    return zone
+end
+
+reads["zone.list"] = function(args)
+    local side, spec = resolve_side(args), zone_kinds[args.kind]
+    local references = field(side, spec[2])
+    assert(references, "This build does not expose the requested zone type")
+    local result = Json.object({side_guid=object_guid(side),items=Json.array(),truncated=false})
+    local size = 0
+    for _, ref in ipairs(collect(references)) do
+        local next_zone = zone_by_id(side, args.kind, id(ref))
+        local row = zone_record(side, args.kind, next_zone)
+        size = size + #Json.encode(row) + 1
+        if size > 45000 then result.truncated=true; break end
+        result.items[#result.items+1] = row
+    end
+    return result
+end
+
+local function prepare_zone(args, adding)
+    local side, spec = resolve_side(args), zone_kinds[args.kind]
+    local selector = side_api_selector(args,side)
+    local descriptor = {}
+    if adding then
+        descriptor.description = args.name
+        descriptor.area = {}
+        local names = {}
+        for _, rp in ipairs(collect(field(side,"rps"))) do names[lower_text(object_name(rp))]=true end
+        for _, vertex in ipairs(args.vertices) do
+            assert(not names[lower_text(vertex.name)], "A reference point name is already in use")
+            descriptor.area[#descriptor.area+1] = {
+                name=vertex.name, latitude=vertex.latitude, longitude=vertex.longitude,
+            }
+        end
+        if present(args.affects) then
+            descriptor.affects={}
+            for i,v in ipairs(args.affects) do descriptor.affects[i]=string.upper(v) end
+        end
+        if present(args.mark_as) then descriptor.markAs = args.mark_as end
+    else
+        local zone = zone_by_id(side, args.kind, args.zone_guid)
+        descriptor.description = field(zone, "description")
+        assert(descriptor.description and descriptor.description~="", "Empty zone description")
+        if present(args.rename) then descriptor.rename=args.rename end
+    end
+    if present(args.active) then descriptor.isactive=args.active end
+    if present(args.locked) then descriptor.locked=args.locked end
+    for _, ref in ipairs(collect(field(side,spec[2]))) do
+        if adding or id(ref) ~= args.zone_guid then
+            local label=lower_text(field(ref,"description") or object_name(ref))
+            assert(label~=lower_text(descriptor.description)
+                and (not descriptor.rename or label~=lower_text(descriptor.rename)),
+                "Ambiguous or duplicate zone description")
+        end
+    end
+    return function()
+        local fn = adding and ScenEdit_AddZone or ScenEdit_SetZone
+        local ok, changed = pcall(fn, selector, spec[1], descriptor)
+        if not ok or not changed then
+            return report("unverified", "Zone write returned no wrapper; inspect zone.list")
+        end
+        local guid = object_guid(changed)
+        local success, after = pcall(function()
+            local fresh = resolve_side(args)
+            return zone_record(fresh, args.kind, zone_by_id(fresh,args.kind,guid))
+        end)
+        if not success then
+            return report("unverified", "Cannot read back zone " .. guid .. "; inspect before retry")
+        end
+        if (not adding and guid ~= args.zone_guid)
+            or after.name ~= (descriptor.rename or descriptor.description)
+            or (present(args.active) and after.active~=args.active)
+            or (present(args.locked) and after.locked~=args.locked)
+            or (adding and (not present(after.point_guids) or #after.point_guids~=#args.vertices)) then
+            return report("unverified","Zone identity, flags or vertex count differ","zone",after)
+        end
+        if (present(args.affects) and not same(affected_types(args.affects),after.affects))
+            or (present(args.mark_as) and after.mark_as~=args.mark_as) then
+            return report("unverified","Affected unit classes or posture differ","zone",after)
+        end
+        return report("verified","Verified identity, name, requested flags and vertex count","zone",after)
+    end
+end
+edits["zone.add"] = function(args) return prepare_zone(args, true) end
+edits["zone.update"] = function(args) return prepare_zone(args, false) end
+
+local function lookup_editor(args)
+    local side = resolve_side(args)
+    assert(object_guid(side)==args.side_guid, "Side identity mismatch")
+    if args.object_kind=="side" then
+        assert(args.side_guid==args.target_guid,"Side GUID mismatch")
+        return object_name(side)
+    end
+    if args.object_kind=="reference_point" then
+        local points=field(side,"rps")
+        assert(points,"Side reference point list is unavailable")
+        for _, rp in ipairs(collect(points)) do
+            if object_guid(rp)==args.target_guid then return object_name(rp) end
+        end
+        return nil
+    end
+    local kind=args.object_kind:gsub("_zone$","")
+    local spec=zone_kinds[kind]
+    local zones=field(side,spec[2])
+    assert(zones,"Zone list unavailable")
+    local name, counts=nil,{}
+    for _,ref in ipairs(collect(zones)) do
+        local label=field(ref,"description") or object_name(ref)
+        counts[lower_text(label)]=(counts[lower_text(label)] or 0)+1
+        if id(ref)==args.target_guid then name=label end
+    end
+    if name then
+        assert(name~="" and counts[lower_text(name)]==1,"Ambiguous zone description")
+        local zone=zone_by_id(side,kind,args.target_guid)
+        assert(field(zone,"description")==name,"Zone name mismatch")
+    end
+    return name
+end
+
+reads["editor_object.get"]=function(args)
+    local name=lookup_editor(args)
+    assert(name~=nil,"Editor object not found")
+    return Json.object({side_guid=args.side_guid,object_kind=args.object_kind,
+        target_guid=args.target_guid,name=name})
+end
+
+edits["editor_object.delete"]=function(args)
+    assert(type(args.confirmation_proof)=="string" and #args.confirmation_proof==64,
+        "Missing confirmation proof")
+    local target=reads["editor_object.get"](args)
+    if args.object_kind=="side" then
+        assert(field(VP_GetScenario(),"PlayerSide")~=args.side_guid,"Cannot remove live player side")
+    end
+    return function()
+        if args.object_kind=="side" then
+            assert(ScenEdit_RemoveSide({side=args.side_guid}), "RemoveSide failed")
+            local sides=VP_GetSides()
+            assert(sides,"Cannot verify side removal")
+            for _,side in ipairs(collect(sides)) do
+                assert(object_guid(side)~=args.side_guid,"Side remains")
+            end
+        else
+            if args.object_kind=="reference_point" then
+                assert(ScenEdit_DeleteReferencePoint({side=args.side_guid,guid=args.target_guid}),
+                    "DeleteReferencePoint failed")
+            else
+                local kind=args.object_kind:gsub("_zone$","")
+                assert(ScenEdit_RemoveZone(args.side_guid,zone_kinds[kind][1],{description=target.name}),
+                    "RemoveZone failed")
+            end
+            assert(lookup_editor(args)==nil,"Target still present")
+        end
+        return Json.object({deleted_guid=args.target_guid,deleted_name=target.name,
+            object_kind=args.object_kind})
+    end
+end
+
+local function station(raw,guid)
+    if not present(raw) then return Json.null end
+    local bearing = nullable_number(field(raw, "bearing"))
+    if present(bearing) then bearing = bearing % 360 end
+    return Json.object({
+        guid=guid, bearing_deg=bearing,
+        bearing_type=nullable_text(lower_text(field(raw, "type"))),
+        distance_nm=nullable_number(field(raw, "distance")),
+        sprint_drift=nullable_boolean(field(raw, "sprint")),
+    })
+end
+
+reads["formation.get"] = function(args)
+    local formation=ScenEdit_GetFormation({guid=args.unit_guid})
+    assert(formation, "Group formation not found")
+    local members=Json.array()
+    for _, member in ipairs(collect_ordered(formation)) do
+        local guid=object_guid(member)
+        if guid~="" then members[#members+1]=station(member,guid) end
+    end
+    return Json.object({group_guid=args.unit_guid, name=nullable_text(field(formation,"name")),
+        lead_guid=nullable_text(field(formation,"lead")), members=members})
+end
+
+reads["unit.editor.get"] = function(args)
+    local unit=unit_for(args.unit_guid)
+    return Json.object({
+        unit_guid=args.unit_guid,
+        latitude=nullable_number(field(unit,"latitude")),
+        longitude=nullable_number(field(unit,"longitude")),
+        heading=nullable_number(field(unit,"heading")),
+        ready_seconds=nullable_number(field(unit,"readytime_v")),
+        auto_detectable=nullable_boolean(field(unit,"autodetectable")),
+        base_guid=normalized_object_reference(field(unit,"base")),
+        group_guid=normalized_object_reference(field(unit,"group")),
+        formation=station(field(unit,"formation"),args.unit_guid),
+    })
+end
+
+local function close(a,b,epsilon)
+    return type(a)=="number" and type(b)=="number" and math.abs(a-b) < (epsilon or 0.00001)
+end
+local function apply_unit(args, write, verify)
+    return function()
+        local applied, response = pcall(write)
+        local observed, after = pcall(reads["unit.editor.get"],args)
+        if not observed then return report("unverified","Cannot read unit after edit") end
+        local ok, matches=pcall(verify,after)
+        if applied and response~=false and ok and matches then
+            return report("verified","Unit readback matched","unit",after)
+        end
+        return report("unverified","Inspect unit state before retrying","unit",after)
+    end
+end
+
+edits["unit.initial.set"] = function(args)
+    unit_for(args.unit_guid)
+    local values={guid=args.unit_guid}
+    for _,key in ipairs({"latitude","longitude","heading"}) do
+        if present(args[key]) then values[key]=args[key] end
+    end
+    if present(args.auto_detectable) then values.autoDetectable=args.auto_detectable end
+    if present(args.ready_minutes) then values.TimeToReady_Minutes=args.ready_minutes end
+    return apply_unit(args,function() return ScenEdit_SetUnit(values) end,function(after)
+        for _,key in ipairs({"latitude","longitude","heading"}) do
+            if present(args[key]) and not close(args[key],after[key]) then return false end
+        end
+        return (not present(args.auto_detectable) or args.auto_detectable==after.auto_detectable)
+            and (not present(args.ready_minutes) or close(after.ready_seconds,args.ready_minutes*60,2))
+    end)
+end
+
+edits["unit.host"] = function(args)
+    local unit,parent=unit_for(args.unit_guid),unit_for(args.parent_guid)
+    assert(field(unit,"side")==field(parent,"side"),"Host and unit must be on the same side")
+    local descriptor={HostedUnitNameOrID=args.unit_guid}
+    if args.mode=="assign_base" then descriptor.SelectedBaseNameOrID=args.parent_guid
+    else descriptor.SelectedHostNameOrID=args.parent_guid end
+    return apply_unit(args,function() return ScenEdit_HostUnitToParent(descriptor) end,function(after)
+        if args.mode=="assign_base" then return after.base_guid==args.parent_guid end
+        local hosted = field(unit_for(args.parent_guid),"hostedUnits")
+        for _, entry in ipairs(collect(hosted)) do
+            if id(entry)==args.unit_guid then return true end
+            for _, child in ipairs(collect(entry)) do
+                if id(child)==args.unit_guid then return true end
+            end
+        end
+        return false
+    end)
+end
+
+edits["formation.set"] = function(args)
+    local unit=unit_for(args.unit_guid)
+    local group=normalized_object_reference(field(unit,"group"))
+    assert(present(group),"A formation station needs a group member")
+    local formation=reads["formation.get"]({unit_guid=group})
+    assert(formation.lead_guid~=args.unit_guid,"Cannot set a station for the leader")
+    return apply_unit(args, function()
+        unit.formation={type=args.bearing_type=="fixed" and "Fixed" or "Rotating",
+            bearing=args.bearing_deg, distance=args.distance_nm, sprint=args.sprint_drift}
+    end, function(after)
+        local p=after.formation
+        -- CMO projects a point, then derives the station from its coordinates.
+        -- On 1900.27 a fixed 105 deg / 3 nm round-trips as 105.096 / 2.996.
+        return present(p) and type(p.bearing_deg)=="number"
+            and math.abs((p.bearing_deg-args.bearing_deg+180)%360-180)<=0.25
+            and close(p.distance_nm,args.distance_nm,math.max(0.01,args.distance_nm*0.005))
+            and p.sprint_drift==args.sprint_drift and p.bearing_type==args.bearing_type
+    end)
+end
+
+edits["mission.flight_waypoint.edit"] = function(args)
+    local flight=flight_for(args)
+    local function course(f)
+        local points=field(f,"course") or field(f,"courseWrapper")
+        assert(points,"Generated flight has no readable course")
+        return collect_ordered(points)
+    end
+    local before = course(flight)
+    local index=args.index
+    if args.action~="refresh" then
+        assert(index>=1 and index<=#before,"Waypoint index outside the current course")
+        assert(object_guid(before[index])==args.waypoint_guid,
+            "Waypoint identity changed; relist this flight before editing")
+    end
+    return function()
+        local ok, response=pcall(function()
+            if args.action=="delete" then
+                -- Build 1900.27 uses zero-based method indices, unlike course tables.
+                return flight:deleteWaypoint(index - 1)
+            elseif args.action=="insert_before" then
+                local point={latitude=args.latitude,longitude=args.longitude}
+                if present(args.name) then point.name=args.name end
+                return flight:insertWaypoint(index - 1,point)
+            else
+                return flight:refreshWaypoints()
+            end
+        end)
+        local visible, after=pcall(function() return course(flight_for(args)) end)
+        local verified = false
+        if ok and visible and response~=false then
+            if args.action=="delete" then
+                verified=#after==#before-1
+                for i, point in ipairs(after) do
+                    local prior=before[i<index and i or i+1]
+                    if object_guid(point)=="" or object_guid(point)~=object_guid(prior) then
+                        verified=false
+                    end
+                end
+            elseif args.action=="insert_before" then
+                local point=after[index]
+                verified=#after==#before+1 and point~=nil
+                    and close(tonumber(field(point,"latitude")),args.latitude)
+                    and close(tonumber(field(point,"longitude")),args.longitude)
+                    and (not present(args.name) or object_name(point)==args.name)
+                if verified then
+                    for i, previous in ipairs(before) do
+                        if object_guid(previous)~=object_guid(after[i<index and i or i+1]) then
+                            verified=false
+                            break
+                        end
+                    end
+                end
+            end
+        end
+        local accepted = ok and args.action=="refresh" and response~=false
+        return Json.object({
+            status=verified and "verified" or (accepted and "accepted" or "unverified"),
+            detail=verified and "Course readback matched" or "Relist flight before continuing",
+            verified=verified, flight_guid=args.flight_guid, previous_count=#before,
+            current_count=visible and #after or Json.null,
+        })
+    end
+end
+end
+BRIDGE.register_planning()

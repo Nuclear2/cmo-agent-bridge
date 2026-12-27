@@ -11,6 +11,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 
+from cmo_agent_bridge import __version__
 from cmo_agent_bridge.application.models import InvocationOutcome
 from cmo_agent_bridge.application.queue_models import (
     CancelQueuedOperationResult,
@@ -23,6 +24,7 @@ from cmo_agent_bridge.application.queue_models import (
     QueuedOperationStatus,
 )
 from cmo_agent_bridge.errors import BridgeError
+from cmo_agent_bridge.operations import planning
 from cmo_agent_bridge.message_log import (
     MessageLogReadResult,
     MessageLogStart,
@@ -81,6 +83,7 @@ from cmo_agent_bridge.operations.models import (
     RtbBehaviorUpdateValue,
     ScenarioTimeCompressionCode,
     ScenarioResult,
+    SituationResult,
     ScenarioContextResult,
     ScoreResult,
     SideLossesResult,
@@ -115,6 +118,7 @@ from cmo_agent_bridge.operations.models import (
 )
 from cmo_agent_bridge.scenario_authoring_mcp import register_scenario_authoring_tools
 from cmo_agent_bridge.scenario_end_report import ScenarioEndReportResult
+from cmo_agent_bridge.scenario_context import SavedFileQuery, SavedScenarioResult, SavedSection
 
 
 class ApplicationPort(Protocol):
@@ -168,6 +172,10 @@ class McpApplicationPort(ApplicationPort, Protocol):
     ) -> McpBridgePrepareResult: ...
 
     async def scenario_context_get(self) -> ScenarioContextResult: ...
+
+    async def scenario_file_get(
+        self, scenario_path: str, page: SavedFileQuery, *, game_root: str | None = None
+    ) -> SavedScenarioResult: ...
 
     async def scenario_end_report_get(self) -> ScenarioEndReportResult: ...
 
@@ -403,10 +411,12 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
     server = FastMCP(
         "CMO Agent Bridge",
         instructions=(
-            "Read and update the running Command: Modern Operations scenario through a local "
-            "file-backed bridge. Use cmo_bridge_diagnose and cmo_bridge_prepare when the "
-            "release-bound runtime is not ready. Live CMO calls require the polling event. "
-            "Before each Lua-backed synchronous read batch, check cmo_time_get_state; verified "
+            "For a named Command: Modern Operations save, use cmo_scenario_file_get without "
+            "starting CMO, preparing the bridge, or touching time. For a finished run read "
+            "cmo_scenario_end_report_get without resuming or re-binding. For live play use "
+            "cmo_bridge_diagnose and cmo_bridge_prepare when the release-bound runtime is "
+            "not ready. Live CMO calls require the polling event. Check cmo_time_get_state "
+            "before a live read window, then start with cmo_situation_get. A verified "
             "pause returns SCENARIO_NOT_ADVANCING without publishing or retrying the call. "
             "Native message-log status and reads are host-only and remain available while paused. "
             "Ordinary CMO mutation tools submit durable requests; use cmo_request_get or "
@@ -415,6 +425,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         log_level="ERROR",
         lifespan=lifespan,
     )
+    # FastMCP 1.x otherwise reports the SDK's own version in initialize.serverInfo.
+    server._mcp_server.version = __version__  # pyright: ignore[reportPrivateUsage]
 
     async def bridge_diagnose() -> McpBridgeDiagnostic:
         return await application.diagnose()
@@ -759,6 +771,76 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         description=(
             "Return metadata, time state, and the current player-side GUID for the loaded CMO "
             "scenario. Resolve that GUID through cmo_side_list before live-player operations."
+        ),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def situation_get(
+        page_size: Annotated[int, Field(ge=1, le=50)] = 25,
+    ) -> SituationResult:
+        return await _invoke(
+            application, "situation.get", {"page_size": page_size}, SituationResult
+        )
+
+    server.add_tool(
+        situation_get,
+        name="cmo_situation_get",
+        title="Take a live player-side snapshot",
+        description=(
+            "One Lua poll: current scenario/time, verified player side, score, and compact "
+            "units, missions, contacts and reference points. page_size caps each list. Use "
+            "the dedicated list/catalog tools for truncated sections. Unavailable is not empty. "
+            "Requires advancing time; use cmo_scenario_file_get for a saved opening position."
+        ),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def end_capture_ensure() -> QueuedOperationReceipt:
+        return await _submit(application, "end_capture.ensure", {})
+
+    server.add_tool(
+        end_capture_ensure,
+        name="cmo_end_capture_ensure",
+        title="Ensure the end-report event",
+        description=_queued_mutation_description(
+            "For an authorized playthrough with polling already installed, check the fixed "
+            "ScenEnded hook and create it only if absent. No script inputs. Existing authored "
+            "events are never edited. Require verified=true with status existing or created; "
+            "conflict/incomplete/unavailable means stop setup and inspect, not retry. "
+            "Never run after the scenario ends or for read-only requests."
+        ),
+        annotations=_mutation_annotations(),
+        structured_output=True,
+    )
+
+    async def scenario_file_get(
+        scenario_path: str,
+        section: SavedSection = "all",
+        offset: Annotated[int, Field(ge=0, le=2_147_483_647)] = 0,
+        limit: Annotated[int, Field(ge=1, le=500)] = 100,
+        game_root: str | None = None,
+    ) -> SavedScenarioResult:
+        try:
+            return await application.scenario_file_get(
+                scenario_path,
+                SavedFileQuery(section=section, offset=offset, limit=limit),
+                game_root=game_root,
+            )
+        except BridgeError as error:
+            raise _bridge_tool_error(error) from error
+
+    server.add_tool(
+        scenario_file_get,
+        name="cmo_scenario_file_get",
+        title="Inspect a saved CMO scenario",
+        description=(
+            "Offline, read-only. Give an absolute .scen/.save path and, if unconfigured, the "
+            "installed CMO game_root. Uses the file's CurrentSide only. No running game, event "
+            "or handshake required. Text is on page zero of overview/all. Offset and limit "
+            "apply separately to each requested list; mission paths retain all vertices in order. "
+            "Not live state: verify identity and changes before issuing commands."
         ),
         annotations=_read_only_annotations(),
         structured_output=True,
@@ -2260,6 +2342,14 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         time_on_target: str | None = None,
         takeoff_date: str | None = None,
         takeoff_time: str | None = None,
+        replace_flight_guids: Annotated[
+            list[Annotated[str, Field(min_length=1)]],
+            Field(
+                min_length=1,
+                description="Only for an authorized rebuild: list ALL current flight GUIDs. CMO can erase them without generating replacements.",
+            ),
+        ]
+        | None = None,
     ) -> QueuedOperationReceipt:
         return await _invoke(
             application,
@@ -2271,6 +2361,7 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
                 "time_on_target": time_on_target,
                 "takeoff_date": takeoff_date,
                 "takeoff_time": takeoff_time,
+                "replace_flight_guids": cast(JsonValue, replace_flight_guids),
             },
             QueuedOperationReceipt,
         )
@@ -2281,9 +2372,11 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         title="Create CMO mission flight plan",
         description=_queued_mutation_description(
             "Generate mission flights from exactly one schedule: YYYY/MM/DD plus HH:MM:SS "
-            "for either time-on-target or takeoff. Waypoint mutation is intentionally absent."
+            "for either time-on-target or takeoff. Existing flights block creation by default. "
+            "Use cmo_mission_flight_waypoint_edit for individual edits. Only rebuild with "
+            "explicit authorization; check verified, created and removed IDs and actual times."
         ),
-        annotations=_create_annotations(),
+        annotations=_destructive_mutation_annotations(),
         structured_output=True,
     )
 
@@ -2606,6 +2699,463 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         title="Get CMO side score",
         description="Return the current victory-point score for one side name or GUID.",
         annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def operation_get(
+        side_guid: Annotated[str, Field(min_length=1, max_length=128)],
+    ) -> planning.OperationResult:
+        return await _invoke(
+            application, "operation.get", {"side_guid": side_guid}, planning.OperationResult
+        )
+
+    server.add_tool(
+        operation_get,
+        name="cmo_operation_get",
+        title="Operation get",
+        description=(
+            "Read Operation Planner clocks, H/L mission anchors, phases, priorities and "
+            "prerequisites. A null field means it was not exposed."
+        ),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def operation_set(
+        side_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        h_hour: Annotated[str, Field(pattern="^\\d{4}/\\d{2}/\\d{2} \\d{2}:\\d{2}:\\d{2}$")]
+        | None = None,
+        l_hour: Annotated[str, Field(pattern="^\\d{4}/\\d{2}/\\d{2} \\d{2}:\\d{2}:\\d{2}$")]
+        | None = None,
+        relative: bool | None = None,
+        h_hour_mission_guid: Annotated[str, Field(min_length=1, max_length=128)] | None = None,
+        l_hour_mission_guid: Annotated[str, Field(min_length=1, max_length=128)] | None = None,
+    ) -> QueuedOperationReceipt:
+        return await _invoke(
+            application,
+            "operation.set",
+            {
+                "side_guid": side_guid,
+                "h_hour": h_hour,
+                "l_hour": l_hour,
+                "relative": relative,
+                "h_hour_mission_guid": h_hour_mission_guid,
+                "l_hour_mission_guid": l_hour_mission_guid,
+            },
+            QueuedOperationReceipt,
+        )
+
+    server.add_tool(
+        operation_set,
+        name="cmo_operation_set",
+        title="Operation set",
+        description=_queued_mutation_description(
+            "Set side Operation Planner H/L clocks (YYYY/MM/DD HH:MM:SS, scenario time) or "
+            "same-side mission anchors. Relative clocks can shift each other. Inspect verified "
+            "and actual readback."
+        ),
+        annotations=_mutation_annotations(),
+        structured_output=True,
+    )
+
+    async def mission_planner_set(
+        side_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        mission_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        operation_name: Annotated[str, Field(min_length=1, max_length=250)] | None = None,
+        phase: Literal["auto", "completed", "active", "on_hold", "none"] | None = None,
+        priority_weight: Annotated[int, Field(ge=0, le=2147483647)] | None = None,
+        start_offset_seconds: Annotated[int, Field(ge=-2147483648, le=2147483647)] | None = None,
+        start_time_enabled: bool | None = None,
+        after_mission_guids: Annotated[
+            list[Annotated[str, Field(min_length=1, max_length=128)]], Field(max_length=64)
+        ]
+        | None = None,
+        prerequisites_enabled: bool | None = None,
+        prerequisites_operator: Literal["and", "or"] | None = None,
+        complete_after_seconds: Annotated[int, Field(ge=0, le=2147483647)] | None = None,
+        completion_enabled: bool | None = None,
+    ) -> QueuedOperationReceipt:
+        return await _invoke(
+            application,
+            "mission.planner.set",
+            {
+                "side_guid": side_guid,
+                "mission_guid": mission_guid,
+                "operation_name": operation_name,
+                "phase": phase,
+                "priority_weight": priority_weight,
+                "start_offset_seconds": start_offset_seconds,
+                "start_time_enabled": start_time_enabled,
+                "after_mission_guids": cast(JsonValue, after_mission_guids),
+                "prerequisites_enabled": prerequisites_enabled,
+                "prerequisites_operator": prerequisites_operator,
+                "complete_after_seconds": complete_after_seconds,
+                "completion_enabled": completion_enabled,
+            },
+            QueuedOperationReceipt,
+        )
+
+    server.add_tool(
+        mission_planner_set,
+        name="cmo_mission_planner_set",
+        title="Mission planner set",
+        description=_queued_mutation_description(
+            "Update Operation Planner fields. Priority 0 is highest. Start offset is signed "
+            "seconds from H-hour; elapsed completion in seconds. Enable conditions explicitly. "
+            "The and/or operator combines trigger conditions. Check verified before dependent "
+            "changes."
+        ),
+        annotations=_mutation_annotations(),
+        structured_output=True,
+    )
+
+    async def unit_mission_queue_get(
+        unit_guid: Annotated[str, Field(min_length=1, max_length=128)],
+    ) -> planning.UnitQueueResult:
+        return await _invoke(
+            application,
+            "unit.mission_queue.get",
+            {"unit_guid": unit_guid},
+            planning.UnitQueueResult,
+        )
+
+    server.add_tool(
+        unit_mission_queue_get,
+        name="cmo_unit_mission_queue_get",
+        title="Unit mission queue get",
+        description=(
+            "Read the CMO Operation Planner mission queue of one unit, not bridge request IDs. "
+            "Null is unavailable, [] is an empty queue."
+        ),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def unit_mission_queue_set(
+        unit_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        mission_guids: Annotated[
+            list[Annotated[str, Field(min_length=1, max_length=128)]], Field(max_length=64)
+        ],
+        allow_multi_mission: bool = True,
+    ) -> QueuedOperationReceipt:
+        return await _invoke(
+            application,
+            "unit.mission_queue.set",
+            {
+                "unit_guid": unit_guid,
+                "mission_guids": cast(JsonValue, mission_guids),
+                "allow_multi_mission": allow_multi_mission,
+            },
+            QueuedOperationReceipt,
+        )
+
+    server.add_tool(
+        unit_mission_queue_set,
+        name="cmo_unit_mission_queue_set",
+        title="Unit mission queue set",
+        description=_queued_mutation_description(
+            "Replace the ordered CMO multi-mission queue for a unit with same-side GUIDs. [] "
+            "clears the list. Not the durable bridge queue or ordinary single assignment. "
+            "Verify the returned order."
+        ),
+        annotations=_mutation_annotations(),
+        structured_output=True,
+    )
+
+    async def editor_fields_get(
+        target: Literal["scenario", "side", "operation", "mission", "unit", "flight"],
+        side_guid: Annotated[str, Field(min_length=1, max_length=128)] | None = None,
+        object_guid: Annotated[str, Field(min_length=1, max_length=128)] | None = None,
+        flight_guid: Annotated[str, Field(min_length=1, max_length=128)] | None = None,
+    ) -> planning.EditorFieldsResult:
+        return await _invoke(
+            application,
+            "editor.fields.get",
+            {
+                "target": target,
+                "side_guid": side_guid,
+                "object_guid": object_guid,
+                "flight_guid": flight_guid,
+            },
+            planning.EditorFieldsResult,
+        )
+
+    server.add_tool(
+        editor_fields_get,
+        name="cmo_editor_fields_get",
+        title="Editor fields get",
+        description=(
+            "Editor diagnostics: inspect public CMO wrapper field and method descriptors only, "
+            "not object values. Side and operation need side_guid, mission adds object_guid; "
+            "flight also needs flight_guid; unit needs object_guid alone."
+        ),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def zone_list(
+        side_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        kind: Literal["no_navigation", "exclusion", "standard"],
+    ) -> planning.ZoneListResult:
+        return await _invoke(
+            application,
+            "zone.list",
+            {"side_guid": side_guid, "kind": kind},
+            planning.ZoneListResult,
+        )
+
+    server.add_tool(
+        zone_list,
+        name="cmo_zone_list",
+        title="Zone list",
+        description=("Read a side's independent CMO zones by kind; not patrol mission areas."),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def zone_add(
+        side_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        kind: Literal["no_navigation", "exclusion", "standard"],
+        name: Annotated[str, Field(min_length=1, max_length=250)],
+        vertices: Annotated[list[planning.ZoneVertex], Field(min_length=3, max_length=64)],
+        active: bool = False,
+        locked: bool | None = None,
+        affects: Annotated[
+            list[Literal["ship", "aircraft", "submarine", "facility"]],
+            Field(min_length=1, max_length=4),
+        ]
+        | None = None,
+        mark_as: Literal["H", "U", "N", "F"] | None = None,
+    ) -> QueuedOperationReceipt:
+        return await _invoke(
+            application,
+            "zone.add",
+            {
+                "side_guid": side_guid,
+                "kind": kind,
+                "name": name,
+                "vertices": [v.model_dump(mode="json") for v in vertices],
+                "active": active,
+                "locked": locked,
+                "affects": cast(JsonValue, affects),
+                "mark_as": mark_as,
+            },
+            QueuedOperationReceipt,
+        )
+
+    server.add_tool(
+        zone_add,
+        name="cmo_zone_add",
+        title="Zone add",
+        description=_queued_mutation_description(
+            "Editor: create a separate zone with new named points in boundary order. Default "
+            "inactive. Only exclusion zones accept mark_as (H hostile, U unfriendly, N neutral, "
+            "F friendly). Check verified and inspect policies separately."
+        ),
+        annotations=_create_annotations(),
+        structured_output=True,
+    )
+
+    async def zone_update(
+        side_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        kind: Literal["no_navigation", "exclusion", "standard"],
+        zone_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        active: bool | None = None,
+        locked: bool | None = None,
+        rename: Annotated[str, Field(min_length=1, max_length=250)] | None = None,
+    ) -> QueuedOperationReceipt:
+        return await _invoke(
+            application,
+            "zone.update",
+            {
+                "side_guid": side_guid,
+                "kind": kind,
+                "zone_guid": zone_guid,
+                "active": active,
+                "locked": locked,
+                "rename": rename,
+            },
+            QueuedOperationReceipt,
+        )
+
+    server.add_tool(
+        zone_update,
+        name="cmo_zone_update",
+        title="Zone update",
+        description=_queued_mutation_description(
+            "Editor: update an independent zone by exact side, kind and GUID. Other zone "
+            "properties stay as set by the author."
+        ),
+        annotations=_mutation_annotations(),
+        structured_output=True,
+    )
+
+    async def unit_editor_get(
+        unit_guid: Annotated[str, Field(min_length=1, max_length=128)],
+    ) -> planning.UnitEditorResult:
+        return await _invoke(
+            application, "unit.editor.get", {"unit_guid": unit_guid}, planning.UnitEditorResult
+        )
+
+    server.add_tool(
+        unit_editor_get,
+        name="cmo_unit_editor_get",
+        title="Unit editor get",
+        description=(
+            "Editor: read assigned base, group, formation, position, detectability and "
+            "readiness in seconds. Null indicates no exposed value."
+        ),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def unit_initial_set(
+        unit_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        latitude: Annotated[float, Field(ge=-90, le=90)] | None = None,
+        longitude: Annotated[float, Field(ge=-180, le=180)] | None = None,
+        heading: Annotated[float, Field(ge=0, le=360)] | None = None,
+        auto_detectable: bool | None = None,
+        ready_minutes: Annotated[int, Field(ge=0, le=525600)] | None = None,
+    ) -> QueuedOperationReceipt:
+        return await _invoke(
+            application,
+            "unit.initial.set",
+            {
+                "unit_guid": unit_guid,
+                "latitude": latitude,
+                "longitude": longitude,
+                "heading": heading,
+                "auto_detectable": auto_detectable,
+                "ready_minutes": ready_minutes,
+            },
+            QueuedOperationReceipt,
+        )
+
+    server.add_tool(
+        unit_initial_set,
+        name="cmo_unit_initial_set",
+        title="Unit initial set",
+        description=_queued_mutation_description(
+            "Editor only: set initial coordinates, immediate heading, auto-detection or minutes "
+            "until ready. Never use to move a unit during ordinary play. Check readback."
+        ),
+        annotations=_mutation_annotations(),
+        structured_output=True,
+    )
+
+    async def unit_host(
+        unit_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        parent_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        mode: Literal["assign_base", "move_to_host"],
+    ) -> QueuedOperationReceipt:
+        return await _invoke(
+            application,
+            "unit.host",
+            {"unit_guid": unit_guid, "parent_guid": parent_guid, "mode": mode},
+            QueuedOperationReceipt,
+        )
+
+    server.add_tool(
+        unit_host,
+        name="cmo_unit_host",
+        title="Unit host",
+        description=_queued_mutation_description(
+            "Editor only. assign_base changes home base without teleporting; move_to_host "
+            "immediately relocates the unit into a compatible host. Do not retry an unverified "
+            "move."
+        ),
+        annotations=_mutation_annotations(),
+        structured_output=True,
+    )
+
+    async def formation_get(
+        unit_guid: Annotated[str, Field(min_length=1, max_length=128)],
+    ) -> planning.FormationResult:
+        return await _invoke(
+            application, "formation.get", {"unit_guid": unit_guid}, planning.FormationResult
+        )
+
+    server.add_tool(
+        formation_get,
+        name="cmo_formation_get",
+        title="Formation get",
+        description=(
+            "Read the formation of a CMO group. Pass the group GUID as unit_guid, not a member."
+        ),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def formation_set(
+        unit_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        bearing_deg: Annotated[float, Field(ge=0, le=360)],
+        bearing_type: Literal["fixed", "rotating"],
+        distance_nm: Annotated[float, Field(ge=0)],
+        sprint_drift: bool = False,
+    ) -> QueuedOperationReceipt:
+        return await _invoke(
+            application,
+            "formation.set",
+            {
+                "unit_guid": unit_guid,
+                "bearing_deg": bearing_deg,
+                "bearing_type": bearing_type,
+                "distance_nm": distance_nm,
+                "sprint_drift": sprint_drift,
+            },
+            QueuedOperationReceipt,
+        )
+
+    server.add_tool(
+        formation_set,
+        name="cmo_formation_set",
+        title="Formation set",
+        description=_queued_mutation_description(
+            "Set a non-leader member's formation bearing (degrees), orientation and distance "
+            "(NM). Read back the formation."
+        ),
+        annotations=_mutation_annotations(),
+        structured_output=True,
+    )
+
+    async def mission_flight_waypoint_edit(
+        side_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        mission_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        flight_guid: Annotated[str, Field(min_length=1, max_length=128)],
+        action: Literal["insert_before", "delete", "refresh"],
+        index: Annotated[int, Field(ge=1)] | None = None,
+        waypoint_guid: Annotated[str, Field(min_length=1, max_length=128)] | None = None,
+        latitude: Annotated[float, Field(ge=-90, le=90)] | None = None,
+        longitude: Annotated[float, Field(ge=-180, le=180)] | None = None,
+        name: Annotated[str, Field(min_length=1, max_length=250)] | None = None,
+    ) -> QueuedOperationReceipt:
+        return await _invoke(
+            application,
+            "mission.flight_waypoint.edit",
+            {
+                "side_guid": side_guid,
+                "mission_guid": mission_guid,
+                "flight_guid": flight_guid,
+                "action": action,
+                "index": index,
+                "waypoint_guid": waypoint_guid,
+                "latitude": latitude,
+                "longitude": longitude,
+                "name": name,
+            },
+            QueuedOperationReceipt,
+        )
+
+    server.add_tool(
+        mission_flight_waypoint_edit,
+        name="cmo_mission_flight_waypoint_edit",
+        title="Mission flight waypoint edit",
+        description=_queued_mutation_description(
+            "Edit one generated mission flight, not a unit course. Use the 1-based index and its waypoint_guid from "
+            "cmo_mission_flight_plan_list; insert_before needs coordinates. Delete removes one point. "
+            "Refresh recalculates timing/fuel. Always relist before another edit."
+        ),
+        annotations=_destructive_mutation_annotations(),
         structured_output=True,
     )
 

@@ -48,7 +48,7 @@ _REQUIRED_TRUE_PRIMITIVES = (
     "manifest_match",
 )
 _CURRENT_REGISTRY = OperationRegistry()
-_DESTRUCTIVE_OPERATIONS = frozenset({"unit.delete", "mission.delete"})
+_DESTRUCTIVE_OPERATIONS = frozenset({"unit.delete", "mission.delete", "editor_object.delete"})
 
 
 def _invalid_inputs(operation: str | None = None) -> BridgeError:

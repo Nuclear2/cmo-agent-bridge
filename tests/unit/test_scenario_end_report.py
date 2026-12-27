@@ -4,7 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from lupa import LuaRuntime
@@ -122,6 +122,73 @@ def test_end_capture_and_host_read_without_polling(tmp_path: Path, native: bool)
     lua.execute("function ScenEdit_GetScore() return 100 end")
     lua.execute(render_dispatcher(create_runtime_snapshot()).decode("utf-8"))
     assert path.read_bytes() == before  # Dedicated hook is one-shot for this activation.
+
+
+def test_old_queue_delivery_cannot_rebind_a_newer_terminal_report(tmp_path: Path) -> None:
+    snapshot = create_runtime_snapshot()
+    code = render_dispatcher(snapshot).decode()
+    identity = {
+        name: getattr(snapshot, name)
+        for name in (
+            "protocol",
+            "runtime_version",
+            "runtime_tag",
+            "release_id",
+            "runtime_asset_sha256",
+            "operation_manifest_sha256",
+        )
+    }
+    lua = LuaRuntime(unpack_returned_tuples=True)
+    g: Any = lua.globals()
+    lua.execute("""
+        io=nil
+        scenario={guid='11111111-1111-4111-8111-111111111111',Title='Sample',
+            CurrentTime='2000-01-01 00:00:00',TimeCompression=1,PlayerSide='TEST'}
+        function VP_GetScenario() return scenario end
+        function VP_GetSides() return {{guid='TEST',name='Test',losses={},expenditures={},
+            units={{guid='DEMO'}}}} end
+        function ScenEdit_CurrentTime() return 1 end
+        function GetBuildNumber() return '1900.27' end
+        function ScenEdit_GetScore() return 0 end
+        function VP_SetTimeCompression(code) scenario.TimeCompression=1 end
+        function ScenEdit_ExportInst(side,units,options) exported=options; return 1 end
+    """)
+
+    def send(op: str, prev: UUID | None, **args: object) -> dict[str, Any]:
+        body = dict(
+            identity,
+            operation=op,
+            expected_lineage_id=str(LINEAGE) if prev else None,
+            expected_activation_id=str(prev) if prev else None,
+            arguments=args,
+        )
+        g.CMO_AGENT_BRIDGE_DELIVERY = lua.table_from(
+            dict(
+                identity,
+                delivery_kind="request",
+                request_id=str(uuid4()),
+                delivery_id=str(uuid4()),
+                request_hash="a" * 64,
+                body_json=json.dumps(body, separators=(",", ":")),
+            )
+        )
+        assert lua.execute(code)
+        return json.loads(g.exported.comment)
+
+    old = uuid4()
+    assert send("bridge.status", None, activation_candidate=str(old))["ok"]
+    assert send("bridge.status", old, activation_candidate=str(ACTIVATION))["ok"]
+    assert send("scenario.get", ACTIVATION)["ok"]
+    assert send("scenario.time_compression.set", old, code=0)["ok"]
+    g.CMO_AGENT_BRIDGE_END_CAPTURE = lua.table_from({})
+    assert lua.execute(code)
+    (tmp_path / g.exported.filename).write_text(json.dumps({"Comments": g.exported.comment}))
+    assert read_scenario_end_report(tmp_path, _session()).status == "available"
+    assert not (tmp_path / f"CMOAgentBridge_End_{old}.inst").exists()
+    g.CMO_AGENT_BRIDGE_END_CAPTURE = None
+    g.CMO_AGENT_BRIDGE_END_BINDING = None
+    assert send("scenario.get", ACTIVATION)["error"]["code"] == "ACTIVATION_MISMATCH"
+    assert g.CMO_AGENT_BRIDGE_END_BINDING is None
 
 
 def test_zero_export_count_does_not_decide_whether_file_is_readable(tmp_path: Path) -> None:

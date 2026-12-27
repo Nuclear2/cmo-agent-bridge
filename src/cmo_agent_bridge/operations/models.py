@@ -19,6 +19,38 @@ from pydantic import (
 )
 from typing_extensions import Self
 
+from cmo_agent_bridge.operations.planning import (
+    MissionPlannerSetArgs as MissionPlannerSetArgs,
+    OperationGetArgs as OperationGetArgs,
+    OperationResult as OperationResult,
+    OperationSetArgs as OperationSetArgs,
+    PlannerEditResult as PlannerEditResult,
+    UnitQueueGetArgs as UnitQueueGetArgs,
+    UnitQueueResult as UnitQueueResult,
+    UnitQueueSetArgs as UnitQueueSetArgs,
+)
+from cmo_agent_bridge.operations.planning import (
+    EditorFieldsArgs as EditorFieldsArgs,
+    EditorFieldsResult as EditorFieldsResult,
+)
+from cmo_agent_bridge.operations.planning import (
+    ZoneAddArgs as ZoneAddArgs,
+    ZoneEditResult as ZoneEditResult,
+    ZoneListArgs as ZoneListArgs,
+    ZoneListResult as ZoneListResult,
+    ZoneUpdateArgs as ZoneUpdateArgs,
+)
+from cmo_agent_bridge.operations.planning import (
+    FlightWaypointEditArgs as FlightWaypointEditArgs,
+    FlightWaypointEditResult as FlightWaypointEditResult,
+    FormationResult as FormationResult,
+    FormationSetArgs as FormationSetArgs,
+    UnitEditResult as UnitEditResult,
+    UnitEditorGetArgs as UnitEditorGetArgs,
+    UnitEditorResult as UnitEditorResult,
+    UnitHostArgs as UnitHostArgs,
+    UnitInitialSetArgs as UnitInitialSetArgs,
+)
 from cmo_agent_bridge.operations.scenario_authoring import (
     AuthoringDataResult,
     EventActionSetArgs,
@@ -1531,6 +1563,12 @@ class MissionFlightPlanCreateArgs(MissionFlightPlanListArgs):
     time_on_target: str | None = None
     takeoff_date: str | None = None
     takeoff_time: str | None = None
+    replace_flight_guids: list[NonEmptyStr] | None = Field(default=None, min_length=1)
+
+    @field_validator("replace_flight_guids")
+    @classmethod
+    def validate_replacement_ids(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else _require_unique(value, "replace_flight_guids")
 
     @field_validator("date_on_target", "takeoff_date")
     @classmethod
@@ -1851,6 +1889,31 @@ class DeleteMissionArgs(StrictModel):
     mission_guid: NonEmptyStr
 
 
+EditorObjectKind = Literal[
+    "side", "reference_point", "standard_zone", "no_navigation_zone", "exclusion_zone"
+]
+
+
+class EditorObjectArgs(StrictModel):
+    side_guid: NonEmptyStr
+    object_kind: EditorObjectKind
+    target_guid: NonEmptyStr
+
+    @model_validator(mode="after")
+    def validate_side_target(self) -> Self:
+        if self.object_kind == "side" and self.side_guid != self.target_guid:
+            raise ValueError("For side deletion, target_guid must equal side_guid")
+        return self
+
+
+class ConfirmedEditorDeleteWireArgs(EditorObjectArgs):
+    confirmation_proof: Sha256
+
+
+class EditorTargetResult(EditorObjectArgs):
+    name: str
+
+
 class ConfirmedDeleteUnitWireArgs(DeleteUnitArgs):
     confirmation_proof: Sha256
 
@@ -1899,6 +1962,7 @@ class BridgeStatusResult(StrictModel):
     runtime_asset_sha256: Sha256
     release_id: Sha256
     build: int = Field(ge=1)
+    build_text: str | None = Field(default=None, exclude_if=_exclude_none)
     manifest_sha256: Sha256
     lineage_id: UuidValue
     activation_id: UuidValue
@@ -2578,6 +2642,10 @@ class MissionFlightPlanListResult(StrictModel):
 
 class MissionFlightPlanCreateResult(MissionFlightPlanListResult):
     created_flight_guids: list[NonEmptyStr]
+    removed_flight_guids: list[NonEmptyStr]
+    verified: bool
+    status: Literal["verified", "no_new_flights", "flights_removed"]
+    detail: str
 
 
 class MissionUpdateResult(StrictModel):
@@ -2897,11 +2965,11 @@ class EmconSetResult(StrictModel):
 class DeleteResult(StrictModel):
     deleted_guid: NonEmptyStr
     deleted_name: str
-    object_kind: Literal["unit", "mission"]
+    object_kind: Literal["unit", "mission"] | EditorObjectKind
 
 
 class DestructivePreviewResult(StrictModel):
-    operation: Literal["unit.delete", "mission.delete", "bridge.reconcile"]
+    operation: Literal["unit.delete", "mission.delete", "editor_object.delete", "bridge.reconcile"]
     target_guid: NonEmptyStr
     target_name: str
     target_type: str
@@ -3237,3 +3305,48 @@ ResultT = TypeVar("ResultT")
 class PagedResult(StrictModel, Generic[ResultT]):
     items: list[ResultT]
     next_cursor: str | None
+
+
+class SituationArgs(StrictModel):
+    page_size: int = Field(default=25, ge=1, le=50)
+
+
+class SituationUnit(StrictModel):
+    guid: NonEmptyStr
+    name: str
+
+
+class SituationMission(SituationUnit):
+    mission_class: str
+    active: bool
+
+
+class SituationContact(SituationUnit):
+    type: str
+    posture: str
+    latitude: float | None
+    longitude: float | None
+
+
+class SituationPoint(SituationUnit):
+    latitude: float
+    longitude: float
+
+
+class SituationResult(StrictModel):
+    scenario: ScenarioResult
+    player: SideResult
+    score: int | None
+    units: list[SituationUnit]
+    missions: list[SituationMission]
+    contacts: list[SituationContact]
+    points: list[SituationPoint]
+    truncated: list[Literal["units", "missions", "contacts", "points"]]
+    unavailable: list[Literal["units", "missions", "contacts", "points", "score"]]
+
+
+class EndCaptureEnsureResult(StrictModel):
+    status: Literal["created", "existing", "conflict", "incomplete", "unavailable"]
+    verified: bool
+    event_guid: str | None
+    detail: str

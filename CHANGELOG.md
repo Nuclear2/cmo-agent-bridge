@@ -2,6 +2,37 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## [0.9.0] - 2026-12-27 (Preview)
+
+新增 21 个 MCP 工具。Steam Build 1900.27 实机结果、计分差异和未验证范围见
+[验证记录](docs/validation-0.9.0.md)。
+
+### Added
+
+- `cmo_scenario_file_get` / CLI `scenario-file`：指定本机 `.scen` 或 `.save`，按保存时选择的
+  玩家方读取简报、计分阈值、兵力、参考点、任务、依赖、航线和时间信息。无需启动游戏或安装 Lua 事件。
+- `cmo_situation_get`：一次轮询取得玩家方、想定时间、分数及四类列表的概览，分别标明截断和不可用。
+- `cmo_end_capture_ensure`：连接后检查或补挂专用终局事件，按组件 ID 关联并读回核验。
+- 支持 H/L 时间和锚点、任务阶段、优先级、前置任务和时间条件、单位多任务队列。
+  支持按 ID 和序号增删已生成航线的航点，并请求 CMO 刷新航线。
+- 支持查询公开包装器字段、普通区／禁航区／排除区、单位初始状态、归属基地、实际驻场和编队站位。
+  编辑器删除扩展到参考点、区域和非玩家阵营，沿用权限设置和预览／确认机制。
+
+### Changed
+
+- 按离线查看、现场推演和结束复盘选择数据源。Skill 入口精简，具体操作移到按需读取的参考文档。
+- 连续读取在同一进程、版本和有效会话下复用握手。每次仍读新状态，暂停时仍执行时间检查。
+- 创建飞行计划默认不覆盖已有 flight。经授权完全重建时，`replace_flight_guids` 必须与当时的
+  全部 flight ID 相符。返回实际时刻及新增、消失的 ID；没有新增时不再宣称生成成功。
+
+### Fixed
+
+- 正确识别带产品版本的 Build 字符串。延迟到达的旧命令不再改变终局快照归属；
+  重载后旧请求被拒绝，执行前拒绝的写操作附上未开始执行的证据。
+- MCP 握手的服务器版本使用 Bridge 自身版本，避免把 Python MCP SDK 版本误认成插件版本。
+- CMO 返回空值但仍修改计划时刻时，使用任务回读判断结果。航点接口处理 Lua 数组与
+  编辑方法不同的索引起点；编队方位支持负角度和跨北方向的读回。
+
 ## [0.8.0] - 2026-09-05 (Preview)
 
 已在 Build 1868 完成本机时间控制与自然终局冒烟。
@@ -573,6 +604,7 @@ CMO Build 1868 下 Mission Size、响应导出锚点和 WeaponAllocation 返回�
 - 自动多任务分配队列、生成后航路点编辑、operation planner 全字段和完整 zone object 编辑尚未覆盖。
 - 已验证 CMO Build 1868；其他 build 需要重新进行兼容性验证。
 
+[0.9.0]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.9.0
 [0.8.0]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.8.0
 [0.7.3]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.7.3
 [0.7.2]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.7.2

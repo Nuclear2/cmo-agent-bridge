@@ -8,8 +8,11 @@ argument types.
 
 - [Status labels](#status-labels)
 - [Selection and result conventions](#selection-and-result-conventions)
+- [Opening and live snapshots](#opening-and-live-snapshots)
 - [Durable queue tools](#durable-queue-tools)
 - [Current read and control tools](#current-read-and-control-tools)
+- [Operation planner and flight tools](#operation-planner-and-flight-tools)
+- [Editor and formation tools](#editor-and-formation-tools)
 - [Current mutation tools](#current-mutation-tools)
 - [Current scenario-authoring tools](#current-scenario-authoring-tools)
 - [Mode-restricted parameters](#mode-restricted-parameters)
@@ -58,6 +61,28 @@ Never infer `CURRENT` from an official Lua function. Never call a proposed tool 
 - Tool registration is determined when the agent task starts. Enabling a plugin does not add tools
   to an already-open task, but `cmo_bridge_prepare` can make the already registered ordinary tools
   ready in the same task.
+
+## Opening and live snapshots
+
+| Tool | Primary inputs | Use and boundary |
+|---|---|---|
+| `cmo_scenario_file_get` | absolute .scen/.save, optional game_root, section, offset, limit | Host-only saved-side snapshot. No binding or poll. See details below. |
+| `cmo_situation_get` | page_size 1–50 (25 default) | Current player, scenario, score, bounded units, contacts, missions and points in one poll; follow up on truncated or unavailable sections. |
+| `cmo_end_capture_ensure` | no arguments | Queued, fixed-script setup after successful connection; see [setup](setup.md#ensure-the-end-capture-event). Require verified existing or created status. |
+
+For `cmo_scenario_file_get` use an absolute `scenario_path` and a trusted installed CMO
+`game_root` if not already configured. No bridge preparation, running game or release of
+time is needed. The file records one selected player, not necessarily the live one.
+
+- `section=overview` or `all` (default), `offset=0`: read description, side briefing,
+  scoring thresholds, counts, saved time and operation clocks. Check truncation and
+  `warnings`: a missing LOADDOC companion can leave a briefing incomplete.
+- To examine geometry, queues or generated flights, request `units`, `points` or `missions`.
+  Page by zero-based `offset` and `limit` (default 100, maximum 500) up to the corresponding
+  count. In `all`, the same page parameters apply separately to each collection.
+- A draft based on `source=saved_file` cannot establish current readiness, contacts or
+  unsaved edits. Before applying it, bind the live run and compare side, objects, ordered
+  geometry and current assignments. Do not switch to a different file on a mismatch.
 
 ## Durable queue tools
 
@@ -355,7 +380,7 @@ Every tool in this subsection is a durable queued mutation and returns `QueuedOp
 | `cmo_mission_create` | side GUID, unique name, category, discriminated mission details; parent pool for package | Create an inactive ordinary mission, task pool, or package for patrol, support, strike, ferry, mining, mine-clearing, or cargo work |
 | `cmo_mission_update` | side GUID, mission GUID, changed supported fields | Update activation, schedule, grouping, profiles, zones, patrol, strike, mining, or cargo options; `flight_size` is aircraft per flight, legacy `minimum_aircraft_required` is Flight_xN flight quantity, and `on_station` is individual units |
 | `cmo_mission_air_refueling_update` | side GUID, mission GUID, changed AAR fields | Configure receiver policy, permitted tanker missions, launch/follow/continue behavior, tanker minimums, receiver queue, fuel threshold, range, and support-tanker limits |
-| `cmo_mission_flight_plan_create` | side GUID, mission GUID, exactly one complete target-time or takeoff-time schedule | Generate mission flights for `YYYY/MM/DD` plus `HH:MM:SS`, then return all flights visible through mission readback |
+| `cmo_mission_flight_plan_create` | side GUID, mission GUID, exactly one complete target-time or takeoff-time schedule | Request flight generation for `YYYY/MM/DD` plus `HH:MM:SS`, then compare actual times and new flight GUIDs; see [flight tools](#operation-planner-and-flight-tools) |
 | `cmo_mission_target_add` | side GUID, mission GUID, target GUID | Add a Strike mission-level target; check current targets first; this is not direct unit fire allocation |
 | `cmo_mission_target_remove` | side GUID, mission GUID, target GUID | Remove a Strike mission-level target |
 | `cmo_mission_cargo_update` | side GUID, mission GUID, add/remove, cargo identity and quantity | Maintain cargo assigned to a cargo mission |
@@ -398,6 +423,51 @@ Every tool in this subsection is also a durable queued mutation.
 | `cmo_unit_add` | side, DBID, name, and exactly one base or coordinate location form | Creates scenario objects; never use during fair player command |
 | `cmo_unit_magazine_adjust` | unit, magazine, weapon, quantity operation | Direct inventory fabrication or correction |
 | `cmo_unit_mount_reload_adjust` | unit, mount, weapon, quantity operation | Direct mount reload fabrication or correction |
+
+## Operation planner and flight tools
+
+These are typed tools for the controlled side. Verify the running build's readback. An accepted
+queue receipt establishes neither field support nor a simulated outcome.
+
+| Tool | Contract |
+|---|---|
+| `cmo_operation_get` | `side_guid` → H/L clocks and anchors, relative mode, per-mission phase, priority and trigger values. Check `available` and `truncated`. |
+| `cmo_operation_set` | Patch `h_hour` and/or `l_hour` (CMO UTC `YYYY/MM/DD HH:MM:SS`), `relative`, or the corresponding `*_mission_guid` anchors. Resolve anchors first. |
+| `cmo_mission_planner_set` | Side + mission GUID. Patch phase, operation name, priority (0 highest), start offset in seconds, prerequisite mission GUIDs and `and`/`or`, elapsed completion seconds and enable flags. Avoid cycles. A delay alone does not enable a trigger. |
+| `cmo_unit_mission_queue_get` | Read multi-mission permission and ordered assignments by unit GUID. Null is unavailable, not empty. |
+| `cmo_unit_mission_queue_set` | Replace the entire ordered mission GUID list of one unit. Use only same-side IDs; more than one requires `allow_multi_mission=true`. Empty explicitly clears. This is CMO scheduling, distinct from bridge FIFO. |
+| `cmo_mission_flight_waypoint_edit` | Side, mission and flight GUIDs. For `insert_before` or `delete` pass a fresh 1-based `index` and the matching `waypoint_guid`. Insert also takes latitude, longitude and optional name. `refresh` takes no waypoint or position. |
+
+Start new packages inactive. Read dependencies and current assignments before replacing them.
+After each change, inspect `verified`, `status` and observed fields, then check again when time
+advances. A triggered mission can change phase. A unit assigned to multiple missions is still
+one asset. Do not count it twice as immediately available.
+
+List first. `cmo_mission_flight_plan_create` can erase existing flights and store takeoff time
+or TOT without generating replacements. Omit `replace_flight_guids` for normal creation; the
+bridge will reject the request if any flights exist. For an explicitly authorized full rebuild,
+preserve the old plan, then pass every current flight GUID in that field. A mismatch requires a
+new review, not an automatic retry. Check `removed_flight_guids` even when new flights appear.
+Stop on `flights_removed`: the original flights disappeared without any new IDs.
+If the result is `no_new_flights`, inspect the actual schedule, assignments, mission settings
+and flight list before deciding whether to change anything. A new GUID is evidence of generation,
+not takeoff. Re-list after each waypoint edit: indices shift. Refresh only acknowledges a timing
+and fuel recalculation request; check the resulting route and schedule.
+
+### Editor and formation tools
+
+| Tool | Contract |
+|---|---|
+| `cmo_editor_fields_get` | Public field and method descriptors only. Select scenario, side, operation, unit, mission or flight. For a flight, `object_guid` is its mission. This does not grant an arbitrary getter/setter. |
+| `cmo_zone_list`, `cmo_zone_add`, `cmo_zone_update` | Standard, exclusion or no-navigation zones. Use distinct named vertices and check area order. For additions specify affected types when needed, posture only for exclusion. Update by GUID to rename, activate/deactivate or change lock. A null flag is unknown. |
+| `cmo_unit_editor_get`, `cmo_unit_initial_set` | Read and set initial position (lat/lon pair), heading, auto-detection and readiness. Readiness input is minutes; readback is seconds. |
+| `cmo_unit_host` | `assign_base` changes the assigned home base. `move_to_host` moves the unit to the host. Confirm compatibility, side and actual hosting. |
+| `cmo_formation_get`, `cmo_formation_set` | Read a group via its GUID in `unit_guid`; edit one non-leading member using its own GUID, fixed or rotating bearing (0–360°; readback normalized modulo 360), distance (NM) and sprint/drift. |
+| `cmo_editor_object_get` | Verify identity of a side, reference point or zone by type, owning side and exact GUID. |
+| `cmo_editor_object_delete_preview`, `cmo_editor_object_delete_confirm` | Restricted destructive workflow. Use the same side, kind, target and returned token. Check dependent geometry, missions and events first. Do not delete the current player side. |
+
+Use these for requested authoring or controlled testing. Ordinary own-group formation management
+can also be a player order. No typed tool guarantees GUI parity across builds.
 
 ## Current scenario-authoring tools
 
@@ -523,7 +593,7 @@ Some current tools are valid in both modes but contain author-only shortcuts:
 | `cmo_scenario_time_compression_set` | Normal simulation control | May be used for test acceleration but never as deterministic single-step |
 | `cmo_time_get_state`, `cmo_time_set`, `cmo_simulation_pulse` | Normal host UI time control under the decision-window policy | May also be used for authoring/test control; a pulse remains a bounded 1x run, not a zero-time or deterministic single step |
 | Relative RPs, task pools/packages, flight plans/TOT, mission AAR | Friendly-side operational use is permitted | May also be used to construct or instrument the scenario |
-| The 19 tools in [Current scenario-authoring tools](#current-scenario-authoring-tools) | Forbidden except the fixed release-owned [end-capture setup](setup.md#ensure-the-end-capture-event) | Permitted only within the explicit author/umpire scope |
+| [Scenario-authoring tools](#current-scenario-authoring-tools) | Forbidden; use the dedicated fixed end-hook operation for setup | Permitted only within the authorized scope |
 | Lua-bearing event components and special-action definitions | No authoring except the fixed release-owned [end-capture setup](setup.md#ensure-the-end-capture-event); may execute an existing legitimate player-facing special action | Trusted code authoring only after line-by-line review, inactive creation, exact readback, saved-copy testing, and explicit activation |
 
 ## Remaining bridge targets
@@ -533,19 +603,15 @@ are now callable.
 
 | Capability | Status | Boundary |
 |---|---|---|
-| Operation-planner phases, priority graph, H/L-hour, and start/completion dependencies | `EXPERIMENTAL` | Record the desired phase graph in the plan; do not fabricate phase or dependency readback |
-| Automatic multi-mission assignment, `AllowMultiMission`, and assignment queues | `EXPERIMENTAL` | The durable command FIFO does not implement CMO unit-to-mission assignment queues; a unit can use only the current single-mission assignment tool |
-| Generated-flight waypoint insert/update/delete and timing refresh | `EXPERIMENTAL` | Current tools create and inspect flight plans; do not claim route mutation |
-| Exclusion, no-nav, standard, and custom-environment zone objects | `EXPERIMENTAL` | Mission areas made from reference points are current; independent zone objects are not |
+| Custom-environment zone objects | Editor | Standard, exclusion and no-navigation zones have dedicated tools. |
 | Remaining writable scenario metadata such as briefing text, database selection, complexity/difficulty, and every environment field | `MANUAL LUA` or editor | Saved description/current-side briefing are readable through `cmo_scenario_context_get`; writing them and the other fields still requires the editor or a separately reviewed author workflow |
 | Deterministic zero-time or fixed-simulation-duration single-step control | `UNSUPPORTED` | UI pause/run is current, but the Regular Time trigger requires scenario time to advance and a pulse may cross more than one CMO tick |
 
 Current complex-planning tools are deliberately narrower than complete GUI parity:
 
-- Task pools and packages can be created and their parent/child identifiers read, but automatic
-  multi-mission queues are absent.
-- Flight plans can be generated from either target date/time or takeoff date/time and listed with
-  all flights visible through mission readback, but waypoint mutation is absent.
+- Pools and packages are separate from ordered unit mission queues. CMO controls actual scheduling.
+- Generated-flight insertion, deletion and refresh are supported. Direct replacement of an
+  entire generated course and all GUI waypoint properties is not.
 - Mission-level AAR settings are writable and readable, but they do not replace observation of
   actual tanker launch, rendezvous, transfer, bingo, loss, diversion, and recovery.
 - Relative points can anchor moving mission geometry, but CMO owns movement and anchor-failure
@@ -556,10 +622,7 @@ Current complex-planning tools are deliberately narrower than complete GUI parit
 Until typed tools exist, use these only in `SCENARIO_AUTHOR` or `UMPIRE` by generating reviewed
 Lua for the user to mount manually:
 
-- configure operation-planner phase, H/L-hour, priority, and start/completion dependency fields;
-- configure automatic multi-mission unit assignment or queue semantics;
-- insert, update, or delete generated-flight waypoints and refresh their timing;
-- create or edit exclusion, no-nav, standard, or custom-environment zone objects;
+- manage custom-environment zones, or unsupported generated-flight waypoint properties;
 - update scenario settings not covered by title, timeline, or global weather;
 - configure group, formation, hosting, proficiency, damage, fuel, or other initial-state fields
   not exposed by dedicated tools.
@@ -581,9 +644,7 @@ The current MCP surface does not provide:
 - a dedicated single-call general-purpose `lua.eval` or unrestricted `lua.call` tool; author-only
   LuaScript event components and special actions can still store and execute arbitrary CMO Lua
   when deliberately composed;
-- reference-point or side deletion through dedicated tools;
 - deterministic zero-time or fixed-simulation-duration single-step control;
-- automatic multi-mission assignment queues or generated-flight waypoint mutation;
 - complete structured airbase runway, taxi, launch-queue, diversion, quick-turn-history,
   loss-event/kill-attribution history, scoring-log, or refueling-history projections; cumulative
   side losses and expenditures are current, while native side-prefixed message-log text remains
@@ -611,7 +672,7 @@ CMO's effective behavior after a consequential write:
 10. persist the compatibility result against the exact build and bridge release.
 
 For flight plans, verify schedule format, multiple-flight enumeration, launch timing, and
-save/reload; waypoint refresh remains outside the current surface. For AAR, verify every requested
+save/reload. Check refresh by re-listing the current course. For AAR, verify every requested
 setting plus actual queueing, bingo behavior, missing tankers, tanker loss, and receiver
 continuation. For moving areas, verify fixed versus rotating bearing, group-lead changes, anchor
 destruction, mission geometry, and save/reload. For event authoring, assemble inactive, read every

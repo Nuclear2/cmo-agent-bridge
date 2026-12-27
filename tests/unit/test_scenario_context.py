@@ -4,7 +4,12 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
+import pytest
+
+from cmo_agent_bridge.errors import BridgeError
+
 from cmo_agent_bridge.scenario_context import (
+    SavedFileQuery,
     ScenarioContextProcessResult,
     ScenarioContextReader,
 )
@@ -41,7 +46,9 @@ def _root_and_scenario(tmp_path: Path) -> tuple[Path, Path]:
     return root, scenario
 
 
-def _success_payload(*, description: str = "<p>Situation</p>", briefing: str = "Orders") -> object:
+def _success_payload(
+    *, description: str = "<p>Situation</p>", briefing: str = "Orders"
+) -> dict[str, object]:
     return {
         "ok": True,
         "scenario_description": description,
@@ -244,6 +251,41 @@ async def test_reader_preserves_powershell_failure_as_unavailable(tmp_path: Path
     assert result.available is False
     assert result.unavailable_reason == "player side not found"
     assert result.player_side_guid == "SIDE-1"
+
+
+@pytest.mark.parametrize("extension", [".scen", ".save"])
+async def test_offline_uses_file_side_without_a_live_guid(tmp_path: Path, extension: str) -> None:
+    root, path = _root_and_scenario(tmp_path)
+    path = path.rename(path.with_suffix(extension))
+    payload = _success_payload(briefing="<b>本方简报</b>")
+    payload["snapshot"] = dict(
+        scenario_guid="SCEN1",
+        title="Empty test",
+        saved_time=None,
+        start_time=None,
+        duration_seconds=86400,
+        database="db",
+        unit_count=0,
+        point_count=0,
+        mission_count=0,
+        units=[],
+        points=[],
+        missions=[],
+    )
+    runner = _FakeRunner(payload)
+    reader = ScenarioContextReader(runner=runner, powershell_executable="powershell.exe")
+    result = await reader.read_file(game_root=root, scenario_path=path, page=SavedFileQuery())
+    assert result.player_side_guid == "SIDE-1"
+    assert result.side_briefing == "本方简报"
+    assert result.source == "saved_file" and not result.live_scenario_identity_verified
+    assert result.units == [] and result.missions == []
+    command = runner.calls[0][0]
+    assert "-SavedSnapshot" in command and "-PlayerSideGuid" not in command
+    with pytest.raises(BridgeError):
+        await reader.read_file(
+            game_root=root, scenario_path=root / "Command.exe", page=SavedFileQuery()
+        )
+    assert len(runner.calls) == 1
 
 
 def test_packaged_script_deserializes_only_the_selected_side() -> None:

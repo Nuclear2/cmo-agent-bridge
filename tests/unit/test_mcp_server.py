@@ -30,7 +30,9 @@ from cmo_agent_bridge.mcp_runtime import (
     McpTimeSetResult,
     McpTimeState,
 )
+from cmo_agent_bridge import __version__
 from cmo_agent_bridge.mcp_server import create_mcp_server
+from cmo_agent_bridge.scenario_context import SavedFileQuery, SavedScenarioResult
 from cmo_agent_bridge.scenario_end_report import ScenarioEndReportResult
 from cmo_agent_bridge.message_log import MessageLogReadResult, MessageLogStatusResult
 from cmo_agent_bridge.operations.models import (
@@ -209,6 +211,15 @@ class _FakeApplication:
             lua_action="return true",
             next_step="Call cmo_bridge_status.",
         )
+
+    async def scenario_file_get(
+        self,
+        scenario_path: str,
+        page: SavedFileQuery,
+        *,
+        game_root: str | None = None,
+    ) -> SavedScenarioResult:
+        raise AssertionError("Unexpected saved scenario call")
 
     async def scenario_context_get(self) -> ScenarioContextResult:
         return ScenarioContextResult.model_validate(_scenario_context_result())
@@ -1141,6 +1152,9 @@ async def test_server_lifespan_starts_and_stops_durable_queue_worker() -> None:
 @pytest.mark.asyncio
 async def test_server_exposes_local_tools_with_operation_annotations() -> None:
     server = create_mcp_server(_FakeApplication({}))
+    init = server._mcp_server.create_initialization_options()  # pyright: ignore[reportPrivateUsage]
+    assert init.server_version == __version__
+    assert "cmo_scenario_file_get" in (server.instructions or "")
 
     tools = await server.list_tools()
     tools_by_name = {tool.name: tool for tool in tools}
@@ -1160,6 +1174,27 @@ async def test_server_exposes_local_tools_with_operation_annotations() -> None:
         "cmo_request_cancel",
         "cmo_queue_status",
         "cmo_scenario_get",
+        "cmo_editor_object_get",
+        "cmo_editor_object_delete_preview",
+        "cmo_editor_object_delete_confirm",
+        "cmo_unit_editor_get",
+        "cmo_unit_initial_set",
+        "cmo_unit_host",
+        "cmo_formation_get",
+        "cmo_formation_set",
+        "cmo_mission_flight_waypoint_edit",
+        "cmo_zone_list",
+        "cmo_zone_add",
+        "cmo_zone_update",
+        "cmo_editor_fields_get",
+        "cmo_operation_get",
+        "cmo_operation_set",
+        "cmo_mission_planner_set",
+        "cmo_unit_mission_queue_get",
+        "cmo_unit_mission_queue_set",
+        "cmo_scenario_file_get",
+        "cmo_situation_get",
+        "cmo_end_capture_ensure",
         "cmo_scenario_context_get",
         "cmo_scenario_end_report_get",
         "cmo_scenario_time_compression_set",
@@ -1235,6 +1270,17 @@ async def test_server_exposes_local_tools_with_operation_annotations() -> None:
         "cmo_mission_delete_confirm",
     }
     mutation_tools = {
+        "cmo_editor_object_delete_confirm",
+        "cmo_unit_initial_set",
+        "cmo_unit_host",
+        "cmo_formation_set",
+        "cmo_mission_flight_waypoint_edit",
+        "cmo_zone_add",
+        "cmo_zone_update",
+        "cmo_operation_set",
+        "cmo_mission_planner_set",
+        "cmo_unit_mission_queue_set",
+        "cmo_end_capture_ensure",
         "cmo_bridge_prepare",
         "cmo_time_set",
         "cmo_simulation_pulse",
@@ -1284,6 +1330,9 @@ async def test_server_exposes_local_tools_with_operation_annotations() -> None:
         "cmo_mission_delete_confirm",
     }
     non_idempotent_tools = {
+        "cmo_editor_object_delete_confirm",
+        "cmo_mission_flight_waypoint_edit",
+        "cmo_zone_add",
         "cmo_simulation_pulse",
         "cmo_unit_add",
         "cmo_unit_magazine_adjust",
@@ -1310,6 +1359,9 @@ async def test_server_exposes_local_tools_with_operation_annotations() -> None:
         "cmo_mission_delete_confirm",
     }
     destructive_tools = {
+        "cmo_mission_flight_plan_create",
+        "cmo_editor_object_delete_confirm",
+        "cmo_mission_flight_waypoint_edit",
         "cmo_unit_attack_contact",
         "cmo_special_action_execute",
         "cmo_event_set",

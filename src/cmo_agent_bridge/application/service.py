@@ -40,6 +40,9 @@ from cmo_agent_bridge.operations.kinds import ExecutionTarget, OperationClass
 from cmo_agent_bridge.operations.models import (
     BridgeStatusArgs,
     ConfirmedDeleteMissionWireArgs,
+    ConfirmedEditorDeleteWireArgs,
+    EditorObjectArgs,
+    EditorTargetResult,
     ConfirmedDeleteUnitWireArgs,
     DeleteMissionArgs,
     DeleteResult,
@@ -78,12 +81,16 @@ _JSON_VALUE_ADAPTER: TypeAdapter[JsonValue] = TypeAdapter(
     config=ConfigDict(strict=True),
 )
 _LOCAL_OPERATION_NAMES = frozenset({"bridge.prepare", "bridge.doctor", "bridge.uninstall"})
-_DESTRUCTIVE_OPERATION_NAMES = frozenset({"unit.delete", "mission.delete"})
+_DESTRUCTIVE_OPERATION_NAMES = frozenset({"unit.delete", "mission.delete", "editor_object.delete"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _URLSAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 _CONFIRMATION_LIFETIME_MS = 60_000
 _SQLITE_INT_MAX = 2**63 - 1
 _DESTRUCTIVE_IMPACTS = {
+    "editor_object.delete": (
+        "Permanent editor deletion. Removing a side also removes all its units and contacts. "
+        "Deleting reference points may change missions and zones. This cannot be undone."
+    ),
     "unit.delete": (
         "Permanently deletes the resolved unit from the scenario. "
         "The bridge cannot undo this action."
@@ -872,6 +879,9 @@ class BridgeApplication:
                 "side_guid": arguments.side_guid,
                 "mission_guid": arguments.mission_guid,
             }
+        elif operation == "editor_object.delete" and type(public_arguments) is EditorObjectArgs:
+            lookup_name = "editor_object.get"
+            lookup_arguments = public_arguments.model_dump(mode="json")
         else:
             raise _orchestration_protocol_error(
                 operation,
@@ -1308,6 +1318,17 @@ class BridgeApplication:
                     type(invocation.wire_arguments) is ConfirmedDeleteMissionWireArgs
                     and invocation.wire_arguments == expected_wire_model
                 )
+            elif operation == "editor_object.delete":
+                exact_public = (
+                    type(public_arguments) is EditorObjectArgs
+                    and type(invocation.public_arguments) is EditorObjectArgs
+                    and invocation.public_arguments == public_arguments
+                )
+                expected_wire_model = ConfirmedEditorDeleteWireArgs.model_validate(expected_wire)
+                exact_wire = (
+                    type(invocation.wire_arguments) is ConfirmedEditorDeleteWireArgs
+                    and invocation.wire_arguments == expected_wire_model
+                )
             else:
                 raise TypeError("operation has no confirmed destructive model")
         except (TypeError, ValidationError, ValueError) as error:
@@ -1353,6 +1374,8 @@ class BridgeApplication:
         try:
             result = DeleteResult.model_validate(validated_result)
             expected_kind = "unit" if operation == "unit.delete" else "mission"
+            if operation == "editor_object.delete":
+                expected_kind = target.type
             if (
                 type(result) is not DeleteResult
                 or result.deleted_guid != target.guid
@@ -1414,6 +1437,13 @@ class BridgeApplication:
                     guid=result.guid,
                     name=result.name,
                     type=result.mission_class,
+                )
+            if operation == "editor_object.delete" and type(public_arguments) is EditorObjectArgs:
+                editor = EditorTargetResult.model_validate(validated_result)
+                if editor.model_dump(exclude={"name"}) != public_arguments.model_dump():
+                    raise ValueError("resolved editor target does not match delete arguments")
+                return DestructiveTarget(
+                    guid=editor.target_guid, name=editor.name, type=editor.object_kind
                 )
             raise TypeError("destructive operation has no exact target result")
         except (TypeError, ValidationError, ValueError) as error:

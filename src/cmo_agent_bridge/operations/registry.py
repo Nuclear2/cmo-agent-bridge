@@ -823,7 +823,7 @@ class OperationRegistry:
             self.count(target=ExecutionTarget.LOCAL),
             self.count(expose_mcp=True),
         )
-        expected = (62, 58, 4, 54)
+        expected = (81, 77, 4, 72)
         if actual != expected:
             raise RuntimeError(
                 f"operation registry surface mismatch: expected {expected}, got {actual}"
@@ -832,6 +832,7 @@ class OperationRegistry:
             {
                 "bridge.reconcile",
                 "unit.delete",
+                "editor_object.delete",
                 "mission.delete",
                 "compat.probe.step",
                 "bridge.prepare",
