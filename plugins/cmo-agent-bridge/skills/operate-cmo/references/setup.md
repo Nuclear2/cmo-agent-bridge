@@ -12,7 +12,7 @@ compatibility with an unverified CMO build.
 | Observation | Failed layer | Next action |
 |---|---|---|
 | No `cmo_*` tools are registered | Agent client could not initialize the stdio MCP server | Run the host bootstrap below, then restart the client and open a new task |
-| `cmo_bridge_diagnose` reports `unconfigured` or `not_prepared` | MCP is running, but its game root or release-bound Lua runtime is not ready | Call `cmo_bridge_prepare` in the current task |
+| `cmo_bridge_diagnose` reports `unconfigured` or `not_prepared` | MCP is running, but its game root or release-bound Lua runtime is not ready | Check the intended root's queue before preparing |
 | Diagnose reports `ready`, but no binding exists | CMO may be paused or not polling the file bridge | Inspect `cmo_time_get_state`; handshake directly while running or use a paused 1x handshake pulse |
 | A running handshake or paused handshake pulse times out | The polling event is inactive, unloaded, or broken | Repair the event; do not keep toggling time or resubmit mutations |
 | `cmo_bridge_status` returns `ok: true` | Host and CMO are connected | Continue with the requested CMO workflow; this does not verify the end-event installation |
@@ -41,7 +41,9 @@ Before upgrading the wheel/plugin, stopping the old MCP server for an upgrade, o
 `cmo_bridge_prepare` / `cmo-bridge prepare`, stop new submissions and require the target root to
 have no unfinished work:
 
-1. Call `cmo_queue_status` or CLI `queue-status`. Require both `queued=0` and `active=0`, and inspect
+1. Call `cmo_queue_status` or CLI `queue-status`. On first setup pass the intended absolute
+   `game_root` to the status check. It does not save that root or require a matching deployment.
+   The status, list and get reads do not start a queue worker. Require `queued=0`, `active=0`, and inspect
    `active_barriers` when `barrier_active=true`; terminal history counts do not block an upgrade.
 2. Wait on the original request IDs until active work is terminal. Cancel only requests that remain
    queued and are no longer wanted.
@@ -56,6 +58,23 @@ barrier details. No runtime files were changed: restart the current/old release,
 recover, resolve any active or effectful quarantined work, and retry only after the gates are clear.
 Never delete or invent a mutation journal, and never change releases during an in-flight mutation or
 quarantine resolution.
+
+## Verify a read-only setup
+
+A saved file needs only `cmo_scenario_file_get`. Do not prepare, pulse or start CMO just to
+read that file. For live use, inspect `cmo_bridge_diagnose` before preparing and again after
+setup in the **same MCP session**. Check both `allow_mutations` and `allow_destructive`.
+
+- `policy_source=configuration` describes the next runtime, not a running worker. Only
+  `runtime` confirms the loaded values. Missing fields, null or `unavailable` are not evidence.
+- For read-only operation require both flags false. If `policy_restart_required` is true,
+  use the idle gate and restart the MCP server. Preparing again repairs outdated files but
+  does not reload policy. Do not test a policy with a write. Clock and dialog controls are
+  separate host actions; avoid them when time and UI must stay unchanged.
+- `PROCESS_IDENTITY_UNAVAILABLE` means the helper could not verify the actual process image
+  and start time. Check the installation and interactive Windows session. Do not assume an
+  elevation mismatch or recommend running the agent as administrator. A CMO startup failure
+  in its own Temp folder is a separate game installation issue.
 
 ## Recover while the MCP tools are present
 

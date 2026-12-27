@@ -203,6 +203,10 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 仍然超时，检查轮询 event 是否启用且允许重复。如果 Agent 中没有出现 `cmo_*` 工具，检查插件与
 `uvx` 后重启 Agent 并新建任务。
 
+从源码测试新版时，`cmo_bridge_diagnose` 还会区分配置文件与运行中实际生效的写入权限。
+遇到 Windows 进程识别失败，先看[只读检查与 Windows 权限](docs/installation.md#只读检查与-windows-权限)，
+不用先给 Agent 提权。
+
 ## 读存档，还是读游戏？
 
 | 你要知道什么 | 工具 | 是否需要走时间 |
@@ -250,6 +254,7 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 想知道「刚才发生了什么」，让 Agent 在操作前用 `cmo_situation_delta` 记一个检查点，事后用
 同一个游标比较。想等到出现某种变化再看，则用 `cmo_watch`。它只在这次调用期间采样，默认不会
 暂停或改变倍速。高倍速下可能跨过指定时刻，短暂变化也可能落在两次采样之间。
+筛选消息时，`message_cursor` 用来继续等，`log_replay_cursor` 用来从本次起点回看完整的玩家可见日志。
 [调用示例](plugins/cmo-agent-bridge/skills/operate-cmo/references/mission-workflows.md)
 
 ## 写操作与暂停

@@ -86,6 +86,49 @@ try {
 using System;
 using System.Runtime.InteropServices;
 
+// Query image and start time through the same read-only handle when .Path
+// or .StartTime is unavailable to a non-elevated PowerShell process.
+public sealed class CmoProcessIdentity
+{
+    public string Executable;
+    public long StartMs;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryFullProcessImageName(
+        IntPtr handle, uint flags, System.Text.StringBuilder name, ref uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(
+        IntPtr handle, out long created, out long exited, out long kernel, out long user);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    public static CmoProcessIdentity Read(int pid)
+    {
+        const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (handle == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        try
+        {
+            var path = new System.Text.StringBuilder(32768);
+            uint size = (uint)path.Capacity;
+            long created, exited, kernel, user;
+            if (!QueryFullProcessImageName(handle, 0, path, ref size) ||
+                !GetProcessTimes(handle, out created, out exited, out kernel, out user))
+                throw new System.ComponentModel.Win32Exception();
+            return new CmoProcessIdentity {
+                Executable = path.ToString(),
+                StartMs = new DateTimeOffset(DateTime.FromFileTimeUtc(created)).ToUnixTimeMilliseconds()
+            };
+        }
+        finally { CloseHandle(handle); }
+    }
+}
+
 public static class CmoForegroundWindow
 {
     [DllImport("user32.dll")]
@@ -160,14 +203,35 @@ catch {
     exit 1
 }
 
-function Get-ProcessStartUnixMs {
-    param(
-        [Parameter(Mandatory = $true)]
-        [Diagnostics.Process]$Process
-    )
+function Get-CmoProcessIdentity {
+    param([Diagnostics.Process]$Process)
 
-    $utc = $Process.StartTime.ToUniversalTime()
-    return ([DateTimeOffset]::new($utc)).ToUnixTimeMilliseconds()
+    try {
+        $image = [string]$Process.Path
+        if (-not [string]::IsNullOrWhiteSpace($image) -and [IO.Path]::IsPathRooted($image)) {
+            return @{
+                Executable = [IO.Path]::GetFullPath($image)
+                StartMs = ([DateTimeOffset]::new($Process.StartTime.ToUniversalTime())).ToUnixTimeMilliseconds()
+            }
+        }
+    }
+    catch {
+        # Some Windows installations do not expose MainModule to this helper.
+    }
+    try {
+        $identity = [CmoProcessIdentity]::Read($Process.Id)
+        if ([string]::IsNullOrWhiteSpace($identity.Executable) -or
+            -not [IO.Path]::IsPathRooted($identity.Executable)) {
+            throw 'Windows returned an empty or relative process image.'
+        }
+        $identity.Executable = [IO.Path]::GetFullPath($identity.Executable)
+        return $identity
+    }
+    catch {
+        Throw-UiFailure -Code "PROCESS_IDENTITY_UNAVAILABLE" `
+            -Message "Cannot verify the CMO process image and start time. Check access and whether CMO and the bridge run at different privilege levels." `
+            -Details @{ pid = $Process.Id; reason = $_.Exception.GetBaseException().Message }
+    }
 }
 
 function Assert-ProcessIdentity {
@@ -182,9 +246,10 @@ function Assert-ProcessIdentity {
     [Diagnostics.Process]$process = $matches[0]
     $process.Refresh()
     $expectedPath = [IO.Path]::GetFullPath($ExpectedExecutable)
-    $actualPath = [IO.Path]::GetFullPath([string]$process.Path)
+    $observed = Get-CmoProcessIdentity -Process $process
+    $actualPath = $observed.Executable
     $samePath = [string]::Equals($actualPath, $expectedPath, [StringComparison]::OrdinalIgnoreCase)
-    $actualStartMs = Get-ProcessStartUnixMs -Process $process
+    $actualStartMs = $observed.StartMs
     if (-not $samePath -or $actualStartMs -ne $ExpectedCreateTimeUnixMs) {
         Throw-UiFailure `
             -Code "PROCESS_IDENTITY_MISMATCH" `
@@ -864,12 +929,12 @@ function Get-Snapshot {
     $state = Get-RunState -RunControl $Context.run_control
     $rate = Get-RateCode -ComboBox $Context.combo
     $multipliers = @(1, 2, 5, 15, 30, 150)
-    $startMs = Get-ProcessStartUnixMs -Process $Context.process
+    $observed = Get-CmoProcessIdentity -Process $Context.process
     return [ordered]@{
         ok = $true
         pid = $ProcessId
-        process_start_time_unix_ms = $startMs
-        executable = [IO.Path]::GetFullPath([string]$Context.process.Path)
+        process_start_time_unix_ms = $observed.StartMs
+        executable = $observed.Executable
         window_handle = $Context.handle.ToInt64()
         window_title = [string]$Context.root.Current.Name
         state = $state

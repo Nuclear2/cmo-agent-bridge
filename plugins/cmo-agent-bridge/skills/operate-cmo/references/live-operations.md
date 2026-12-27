@@ -190,7 +190,8 @@ multi-step work that needs the exact runtime identity.
 
 - Resolve GUIDs before mutation and send only fields that should change.
 - Treat a `course` as an ordered waypoint list. Use `course=[]` only when intentionally clearing
-  it.
+  it. Check the current plotted course with `cmo_unit_get` after time advances. An empty list
+  means no plotted waypoints; null means unavailable. A mission flight plan is separate.
 - Before changing a contact posture, compare classification, age, uncertainty, emissions,
   detections, side posture, and ROE. Proximity alone does not establish hostility.
 - Before a manual attack, read existing allocations and call
@@ -298,10 +299,12 @@ contact into adversary ground truth merely to simplify target assignment.
 
 1. List observer-side contacts and fetch details for candidates relevant to the objective.
 2. Compare age, uncertainty, classification, emissions, detection history, BDA, and current combat
-   relationships.
+   relationships. Top-level `age_seconds` is time known. For freshness check each
+   `last_detections[].age_seconds`; an old track can have a recent update.
 3. Distinguish the adversary's most likely behavior, dangerous plausible behavior, and collection
    needed to tell them apart.
-4. Read side posture and effective doctrine. Change contact posture only when identification,
+4. Read side posture and effective doctrine. An empty WRA result does not establish permission,
+   prohibition or inheritance. Change contact posture only when identification,
    authority, and requested ROE justify it.
 5. Read the proposed attacker's current mission and effective doctrine. If it is executing an
    active Patrol whose subtype and responsibility area cover this contact and whose mission
@@ -505,6 +508,8 @@ authority, expected gain, and a recovery path.
 
 During continuing combat, use observer-side contact BDA and native messages as evidence, preserve
 uncertainty, and avoid treating repeated BDA or sinking messages as duplicate platform losses.
+Read the entire line: `HIT: Missed` can report near-miss blast effects. Distinguish a direct
+hit, nearby detonation, reported damage and confirmed destruction.
 
 ## Close with a post-action review
 

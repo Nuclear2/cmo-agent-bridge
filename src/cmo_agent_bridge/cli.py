@@ -18,6 +18,7 @@ from cmo_agent_bridge.bootstrap import (
     POLL_ACTION_SCRIPT,
     build_application_runtime,
     build_offline_maintenance_runtime,
+    build_queue_reader,
     prepare_bridge,
 )
 from cmo_agent_bridge.errors import BridgeError, ErrorCode
@@ -244,8 +245,7 @@ def request_get(
 ) -> None:
     """Read one durable queue request without contacting CMO."""
     try:
-        runtime = build_application_runtime(game_root=game_root)
-        result = runtime.queue_service.get(request_id=request_id)
+        result = build_queue_reader(game_root=game_root).get(request_id=request_id)
     except BridgeError as error:
         _fail(error, exit_code=2)
         return
@@ -333,8 +333,7 @@ def queue_status(
 ) -> None:
     """Show durable queue counts without contacting CMO."""
     try:
-        runtime = build_application_runtime(game_root=game_root)
-        result = runtime.queue_service.summary()
+        result = build_queue_reader(game_root=game_root).summary()
     except BridgeError as error:
         _fail(error, exit_code=2)
         return

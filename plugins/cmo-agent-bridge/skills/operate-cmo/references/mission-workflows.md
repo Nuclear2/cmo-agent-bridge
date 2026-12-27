@@ -100,6 +100,15 @@ Example `cmo_watch` input after a mission-focused baseline:
   `contains` matches a case-insensitive literal in player/unscoped log text, not a regex.
   Omit `message_cursor` unless conditions include `scenario_message`. Without a native
   cursor, logging starts at the first log read, not at the situation baseline.
+- Keep three positions separate. `delta.cursor` is for state; `message_cursor` continues the
+  watch **past every scanned entry**, including nonmatches. For a complete log, keep the
+  `next_cursor` from your own `cmo_message_log_read` calls. If you need to replay just this
+  watch, use `cmo_message_log_read(side_name=<player>, cursor=<log_replay_cursor>)` and page
+  forward. It can include later entries too. Never move your full-log cursor to a filtered
+  watch's end merely because the watch timed out.
+- Check `filtered_message_count` even if `messages=[]`. For example, waiting for "destroyed"
+  can skip five entries including a near miss. A message-only match returns `reason=matched`
+  and nonempty `messages` with `matched=[]`: that last list holds only state changes.
 - Read `reason`, `matched`, `messages`, `dialog`, `delta` and warnings. A message can cause a pause:
   inspect returned messages even for `paused` or `modal`. Check the end report before any
   resume. `end_report_available` without a baseline is only the last bound report. A blocked
@@ -110,7 +119,7 @@ Example `cmo_watch` input after a mission-focused baseline:
   never resumes, changes rate, or runs after return. Each comparison takes time. A short
   event can go unseen. Neither timeout nor simulation limit proves nothing happened.
   The simulation budget counts from the supplied checkpoint or first sample. A match can
-  already be past the limit; reassess at the returned time.
+  already be past the limit; check `simulation_overshoot_seconds` and reassess at the returned time.
 - Continue with the latest `delta.cursor` and `message_cursor` if provided. Check
   `truncated`, `unavailable`, missing IDs and `change_count`. Narrow an incomplete watch
   or read the dedicated lists. A vanished track is not a confirmed kill. Only the last 32

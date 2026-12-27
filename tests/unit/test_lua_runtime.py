@@ -3787,6 +3787,31 @@ def test_lua_unit_get_round_trip_supports_guid_and_name_selectors(
     assert result["mission_name"] == "Blue CAP"
 
 
+@pytest.mark.parametrize(
+    ("course", "expected"),
+    [
+        ("nil", None),
+        ("{}", []),
+        (
+            "{[2]={Latitude=3, Longitude=4}, [1]={latitude=1, longitude=2, altitude=5}}",
+            [
+                {"latitude": 1, "longitude": 2, "altitude": 5},
+                {"latitude": 3, "longitude": 4, "altitude": None},
+            ],
+        ),
+        ("{{latitude=1, longitude=2}, {latitude=95, longitude=4}}", None),
+    ],
+)
+def test_unit_get_reports_ordered_course_without_a_write(course: str, expected: object) -> None:
+    run = _run_lua(
+        "unit.get",
+        {"unit_guid": "UNIT-BLUE-1"},
+        fixture_script=f'ScenEdit_GetUnit({{guid="UNIT-BLUE-1"}}).course = {course}',
+    )
+    assert cast(dict[str, JsonValue], run.result)["course"] == expected
+    assert run.set_unit_calls == ()
+
+
 def test_lua_unit_combat_status_returns_damage_fuel_and_engagement_state() -> None:
     run = _run_lua("unit.combat_status.get", {"unit_guid": "UNIT-BLUE-1"})
     result = cast(dict[str, JsonValue], run.result)

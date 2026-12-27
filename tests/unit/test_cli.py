@@ -556,6 +556,10 @@ def test_queue_cli_inspection_wait_cancel_and_summary_delegate_locally(
     monkeypatch.setattr(cli_module, "build_application_runtime", fake_build)
     runner = CliRunner()
 
+    def fake_reader(**_kwargs: object) -> _ObservingQueueService:
+        return queue
+
+    monkeypatch.setattr(cli_module, "build_queue_reader", fake_reader)
     get_result = runner.invoke(app, ["request-get", str(_REQUEST_ID)])
     wait_result = runner.invoke(
         app,

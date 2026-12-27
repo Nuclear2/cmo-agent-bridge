@@ -2,7 +2,7 @@
 
 from typing import Final
 
-MANIFEST_SHA256: Final = "9cd03d3ac395fc6aac6563eac6fb98fd37a7798aef829ebd3a1e1ed654bd6410"
+MANIFEST_SHA256: Final = "a9cc346b40a72dc17ec597e1a158efedbfa775820ed86267e9a87c4597df7d4b"
 OPERATIONS: Final[tuple[dict[str, object], ...]] = ({'arguments_ast': {'no_extra_fields': True,
                     'properties': {'accept_lineage_id': {'nullable': True, 'type': 'uuid'},
                                    'activation_candidate': {'type': 'uuid'}},
@@ -940,13 +940,13 @@ OPERATIONS: Final[tuple[dict[str, object], ...]] = ({'arguments_ast': {'no_extra
   'invariant_ids': ['unit_get_selector_form'],
   'name': 'unit.get',
   'public_arguments_model': 'UnitGetArgs',
-  'public_result_factory': 'UnitResult',
+  'public_result_factory': 'UnitDetailResult',
   'recovery_factory': 'none',
   'target': 'cmo',
   'trusted_fields': [],
   'wire_arguments_model': 'UnitGetArgs',
   'wire_resolver': 'model',
-  'wire_result_factory': 'UnitResult'},
+  'wire_result_factory': 'UnitDetailResult'},
  {'arguments_ast': {'no_extra_fields': True,
                     'properties': {'unit_guid': {'min_length': 1, 'type': 'string'}},
                     'required': ['unit_guid'],

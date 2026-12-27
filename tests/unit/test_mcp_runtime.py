@@ -21,7 +21,7 @@ from cmo_agent_bridge.application.queue_models import (
     QueuedOperationStatus,
 )
 from cmo_agent_bridge.application.service import BridgeApplication
-from cmo_agent_bridge.bootstrap import ApplicationRuntime, PreparedBridge
+from cmo_agent_bridge.bootstrap import ApplicationRuntime, PreparedBridge, prepare_bridge as real_prepare
 from cmo_agent_bridge.config import BridgeConfig
 from cmo_agent_bridge.errors import BridgeError, ErrorCode
 from cmo_agent_bridge.mcp_runtime import McpRuntimeManager
@@ -655,6 +655,73 @@ async def test_prepare_hot_activates_the_same_mcp_server(
 
 
 @pytest.mark.asyncio
+async def test_inspection_before_prepare_and_repair_in_place(tmp_path: Path) -> None:
+    game = _game_root(tmp_path)
+    local = tmp_path / "local"
+    local.mkdir()
+    server = create_mcp_server(McpRuntimeManager(local_app_data=local))
+    status = _structured(await server.call_tool("cmo_queue_status", {"game_root": str(game)}))
+    assert status["active"] == status["queued"] == 0
+    assert status["barrier_active"] is False
+    assert not (game / "Lua" / "CMOAgentBridge").exists()
+    assert _structured(await server.call_tool("cmo_bridge_diagnose", {}))["game_root"] is None
+
+    manager = McpRuntimeManager(game_root=game, local_app_data=local)
+    assert not (await manager.diagnose()).ready
+    assert (await manager.queue_list()).items == ()
+    await manager.prepare()
+    paths = FileBridgePaths.build(game, local)
+    entry = paths.lua_root / "on_scenario_ended.lua"
+    installed = entry.read_bytes()
+    entry.write_bytes(b"-- entry from an older client")
+    assert not (await manager.diagnose()).ready
+    new = McpRuntimeManager(game_root=game, local_app_data=local)
+    assert not (await new.queue_summary()).barrier_active
+    assert (await new.queue_list()).items == ()
+    assert not (await new.diagnose()).ready
+    assert (await manager.prepare()).ready
+    assert entry.read_bytes() == installed
+    assert (await manager.diagnose()).ready
+
+    entry.unlink()
+    paths.pending_file.parent.mkdir(parents=True, exist_ok=True)
+    paths.pending_file.write_bytes(b"unresolved")
+    with pytest.raises(BridgeError) as blocked:
+        await manager.prepare()
+    assert blocked.value.code is ErrorCode.STATE_CONFLICT
+    assert blocked.value.details["pending_journal"] is True
+    assert not entry.exists()
+    assert paths.pending_file.read_bytes() == b"unresolved"
+
+
+@pytest.mark.asyncio
+async def test_diagnose_shows_active_policy_not_just_config_on_disk(tmp_path: Path) -> None:
+    game = _game_root(tmp_path)
+    local = tmp_path / "local"
+    local.mkdir()
+    store = runtime_module.BridgeConfigStore(local_app_data=local)
+    config = BridgeConfig(game_root=game, allow_mutations=False, allow_destructive=False)
+    store.save(config)
+    manager = McpRuntimeManager(local_app_data=local)
+    before = await manager.diagnose()
+    assert before.policy_source == "configuration"
+    assert before.allow_mutations is before.allow_destructive is False
+    await manager.prepare()
+    server = create_mcp_server(manager)
+    data = _structured(await server.call_tool("cmo_bridge_diagnose", {}))
+    assert data["policy_source"] == "runtime"
+    assert data["allow_mutations"] is data["allow_destructive"] is False
+    assert data["policy_restart_required"] is False
+    store.save(config.model_copy(update={"allow_mutations": True, "allow_destructive": True}))
+    stale = await manager.diagnose()
+    assert stale.policy_restart_required
+    assert stale.allow_mutations is stale.allow_destructive is False
+    fresh = await McpRuntimeManager(local_app_data=local).diagnose()
+    assert fresh.allow_mutations is fresh.allow_destructive is True
+    assert not fresh.policy_restart_required
+
+
+@pytest.mark.asyncio
 async def test_concurrent_prepare_is_single_flight(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -675,7 +742,7 @@ async def test_concurrent_prepare_is_single_flight(
 
     def fake_prepare(**_kwargs: object) -> PreparedBridge:
         calls["prepare"] += 1
-        return prepared
+        return real_prepare(game_root=game_root, local_app_data=local_app_data)
 
     def fake_build(**_kwargs: object) -> ApplicationRuntime:
         calls["build"] += 1
@@ -749,7 +816,7 @@ async def test_queue_surface_delegates_and_wakes_worker(
         ("cancel", _QUEUE_REQUEST_ID),
         ("summary", None),
     ]
-    assert worker.start_count == 6
+    assert worker.start_count == 3
     assert worker.wake_count == 2
 
 
@@ -786,9 +853,12 @@ async def test_queue_lifecycle_is_lazy_and_stops_built_worker(
     assert worker.start_count == 0
 
     summary = await manager.queue_summary()
+    assert summary.queued == 0
+    assert build_count == 0
+    assert worker.start_count == 0
+    await manager.queue_wait(_QUEUE_REQUEST_ID, 0.5)
     await manager.stop_queue_worker()
 
-    assert summary.queued == 1
     assert build_count == 1
     assert worker.start_count == 1
     assert worker.stop_count == 1
@@ -818,7 +888,7 @@ async def test_start_waits_for_slow_stop_before_restarting_queue_worker(
     monkeypatch.setattr(runtime_module, "build_application_runtime", fake_build)
     manager = McpRuntimeManager(game_root=game_root, local_app_data=local_app_data)
     await manager.start_queue_worker()
-    await manager.queue_summary()
+    await manager.queue_wait(_QUEUE_REQUEST_ID, 0.5)
     assert worker.start_count == 1
 
     stopping = asyncio.create_task(manager.stop_queue_worker())
@@ -901,7 +971,7 @@ async def test_shutdown_racing_queue_change_cannot_restart_inactive_worker(
     monkeypatch.setattr(runtime_module, "build_application_runtime", fake_build)
     manager = McpRuntimeManager(game_root=game_root, local_app_data=local_app_data)
     await manager.start_queue_worker()
-    await manager.queue_summary()
+    await manager.queue_wait(_QUEUE_REQUEST_ID, 0.5)
 
     reached_after_ensure = asyncio.Event()
     release_queue_change = asyncio.Event()

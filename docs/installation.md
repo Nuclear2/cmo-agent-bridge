@@ -90,6 +90,33 @@ cmo-bridge prepare `
 
 每次升级 bridge 后都要重新运行 `prepare`，确保主机 wheel 和 CMO 侧 Lua runtime 属于同一发布版。
 
+## 只读检查与 Windows 权限
+
+只分析存盘文件时，用 `cmo_scenario_file_get` 读取副本即可。即使 CMO 启动失败，也可以先走这条路径。
+以下新增诊断字段和部署前查询适用于当前源码；旧版缺少字段时，不能据此判断权限。
+
+1. 用 `cmo_bridge_diagnose` 确认目标目录和 `config_path`。要限制想定写入，在这份现有配置中确认
+   `allow_mutations = false` 和 `allow_destructive = false`，不要覆盖其他设置。
+2. 查看 `policy_source`。`configuration` 仅代表下一次载入的配置；`runtime` 才是本次 MCP 进程
+   已加载的值；`unavailable` 表示无法确认。如果 `policy_restart_required=true`，先确认队列空闲，
+   重启 MCP 服务，再核对一次。重新运行 `prepare` 不会替换已经加载的策略。
+3. 需要连接实机时，可以在 Lua 尚未部署或版本不匹配时先查 `cmo_queue_status`。首次使用可传入
+   绝对路径 `game_root`，不会切换保存的根目录。确认没有待执行项或屏障后才做 `cmo_bridge_prepare`。
+   它会写入游戏侧桥接文件并启动工作进程，不会自动推进游戏。随后在同一会话再次诊断：
+   确认来源是 `runtime`、两个开关都是 `false`，且无需重启。无需试写想定。
+4. 这两个开关限制想定写操作。时控和弹窗确认是独立的主机操作；要保持时间不动，只读
+   `cmo_time_get_state`，不要握手脉冲、释放时间或确认弹窗。
+
+在同一个交互式 Windows 会话里运行游戏和 MCP 服务，优先使用普通用户权限。
+如果 PowerShell 读不到实际进程路径，新版会用 Windows 受限查询接口读取映像路径与启动时间，
+继续核对进程和窗口。出现 `PROCESS_IDENTITY_UNAVAILABLE` 或身份不匹配时，不会尝试点击。
+检查两边的启动权限和目标目录，切勿用配置路径冒充实际路径。
+
+如果 CMO 单独启动就因 `Temp/Process_*` 被拒绝访问，先解决游戏自己的目录权限问题。
+咨询发行方是否支持安装到当前用户可写的独立游戏库或重定位临时目录。不要为排查这个错误
+放宽整个 Program Files 的权限，也无需把 Agent 改成管理员运行。Steam 1900.27 的实测不能代替
+Matrix 1900.23 上的验证。参见 [Issue #3](https://github.com/Nuclear2/cmo-agent-bridge/issues/3)。
+
 ## 在想定中挂载两个桥接事件
 
 首次接入、两个事件都没有时，先运行 `prepare` 部署脚本，再由玩家在推演开始前、时间暂停时，

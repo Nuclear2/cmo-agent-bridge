@@ -25,15 +25,17 @@ from cmo_agent_bridge.application.queue_models import (
     QueuedOperationReceipt,
     QueuedOperationStatus,
 )
+from cmo_agent_bridge.application.queue_service import QueueService
 from cmo_agent_bridge.bootstrap import (
     END_ACTION_SCRIPT,
     POLL_ACTION_SCRIPT,
     ApplicationRuntime,
     PreparedBridge,
     build_application_runtime,
+    build_queue_reader,
     prepare_bridge,
 )
-from cmo_agent_bridge.config import BridgeConfigStore
+from cmo_agent_bridge.config import BridgeConfig, BridgeConfigStore
 from cmo_agent_bridge.errors import BridgeError, ErrorCode
 from cmo_agent_bridge.message_log import (
     MessageLogReadResult,
@@ -51,6 +53,7 @@ from cmo_agent_bridge.operations.models import (
     ScenarioScoringThresholds,
 )
 from cmo_agent_bridge.operations.registry import OPERATION_REGISTRY
+from cmo_agent_bridge.protocol.runtime import RuntimeSnapshot
 from cmo_agent_bridge.runtime_bundle import (
     create_runtime_snapshot,
     render_dispatcher,
@@ -179,6 +182,10 @@ class McpBridgeDiagnostic(BaseModel):
     error_code: str | None
     error_message: str | None
     required_next_action: str
+    allow_mutations: bool | None = None
+    allow_destructive: bool | None = None
+    policy_source: Literal["runtime", "configuration", "unavailable"] = "unavailable"
+    policy_restart_required: bool = False
     end_capture_lua_action: str = END_ACTION_SCRIPT
 
 
@@ -408,6 +415,19 @@ def diagnose_bridge(
             runtime_tag=snapshot.runtime_tag,
         )
 
+    return _diagnose_deployment(store, config, snapshot).model_copy(
+        update={
+            "allow_mutations": config.allow_mutations,
+            "allow_destructive": config.allow_destructive,
+            "policy_source": "configuration",
+        }
+    )
+
+
+def _diagnose_deployment(
+    store: BridgeConfigStore, config: BridgeConfig, snapshot: RuntimeSnapshot
+) -> McpBridgeDiagnostic:
+    assert config.game_root is not None
     paths = FileBridgePaths.build(config.game_root, store.local_app_data)
     dispatcher_path = paths.lua_root / "versions" / snapshot.runtime_tag / "dispatcher.lua"
     poll_path = paths.lua_root / "poll.lua"
@@ -859,9 +879,16 @@ class McpRuntimeManager:
                     return receipt
         raise RuntimeError("UI coordination lock unexpectedly suppressed queue submission")
 
+    def _queue_reader(self, game_root: str | None = None) -> QueueService:
+        if self._runtime is not None and game_root is None:
+            return self._runtime.queue_service
+        return build_queue_reader(
+            game_root=Path(game_root) if game_root is not None else self._game_root,
+            local_app_data=self._local_app_data,
+        )
+
     async def queue_get(self, request_id: UUID) -> QueuedOperationStatus:
-        runtime = await self._ensure_runtime()
-        return runtime.queue_service.get(request_id=request_id)
+        return self._queue_reader().get(request_id=request_id)
 
     async def queue_wait(
         self,
@@ -881,8 +908,7 @@ class McpRuntimeManager:
         states: frozenset[OperationQueueState] | None = None,
         cursor: int | None = None,
     ) -> QueuedOperationList:
-        runtime = await self._ensure_runtime()
-        return runtime.queue_service.list(limit=limit, states=states, cursor=cursor)
+        return self._queue_reader().list(limit=limit, states=states, cursor=cursor)
 
     async def queue_cancel(self, request_id: UUID) -> CancelQueuedOperationResult:
         runtime = await self._ensure_runtime()
@@ -892,9 +918,8 @@ class McpRuntimeManager:
                 runtime.queue_worker.wake()
             return result
 
-    async def queue_summary(self) -> QueueSummary:
-        runtime = await self._ensure_runtime()
-        return runtime.queue_service.summary()
+    async def queue_summary(self, game_root: str | None = None) -> QueueSummary:
+        return self._queue_reader(game_root).summary()
 
     async def message_log_status(self) -> MessageLogStatusResult:
         runtime = await self._ensure_runtime()
@@ -1399,9 +1424,24 @@ class McpRuntimeManager:
             selected_root = (
                 self._runtime.paths.game_root if self._runtime is not None else self._game_root
             )
-            return diagnose_bridge(
+            result = diagnose_bridge(
                 game_root=selected_root,
                 local_app_data=self._local_app_data,
+            )
+            if self._runtime is None:
+                return result
+            config = self._runtime.config
+            changed = (
+                result.allow_mutations != config.allow_mutations
+                or result.allow_destructive != config.allow_destructive
+            )
+            return result.model_copy(
+                update={
+                    "allow_mutations": config.allow_mutations,
+                    "allow_destructive": config.allow_destructive,
+                    "policy_source": "runtime",
+                    "policy_restart_required": changed,
+                }
             )
 
     async def prepare(
@@ -1428,7 +1468,11 @@ class McpRuntimeManager:
                             "next_step": "restart the MCP server with the requested game root",
                         },
                     )
-                return _runtime_result(self._runtime)
+                diagnostic = diagnose_bridge(
+                    game_root=active_root, local_app_data=self._local_app_data
+                )
+                if diagnostic.ready:
+                    return _runtime_result(self._runtime)
 
             prepared = await asyncio.to_thread(
                 prepare_bridge,
@@ -1436,6 +1480,10 @@ class McpRuntimeManager:
                 local_app_data=self._local_app_data,
                 replace_saved_game_root=replace_saved_game_root,
             )
+            if self._runtime is not None:
+                # Repair the same release under the normal pending-work gate. The
+                # existing worker and any calls holding this runtime stay attached.
+                return _runtime_result(self._runtime)
             candidate = build_application_runtime(
                 game_root=prepared.paths.game_root,
                 local_app_data=self._local_app_data,

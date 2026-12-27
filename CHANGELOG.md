@@ -2,6 +2,15 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## [Unreleased]
+
+- Windows 读不到进程路径时，改用受限查询核对映像和启动时间。诊断会区分已保存与实际
+  生效的写入开关，并提示何时需要重启。感谢 [@gcfgcw4c7v-lab](https://github.com/gcfgcw4c7v-lab)
+  提供 [Matrix 版的复现细节](https://github.com/Nuclear2/cmo-agent-bridge/issues/3)。
+- 部署前即可检查本地队列；同一会话再次准备时会复查并修复失效的部署。
+- `cmo_unit_get` 能独立读取当前航线。`cmo_watch` 返回日志回读起点、过滤数量和超出模拟时间
+  预算的秒数。补充近失、接触年龄、空 WRA 和队列时间戳的判读说明。
+
 ## [0.10.1] - 2026-12-27 (Preview)
 
 - 新增 `cmo_dialog_acknowledge`。在 `cmo_watch`、`cmo_time_get_state` 或暂停错误中查看

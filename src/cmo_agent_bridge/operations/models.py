@@ -2228,6 +2228,16 @@ class UnitCatalogItem(StrictModel):
     type: str
 
 
+class UnitDetailResult(UnitResult):
+    course: list[CourseWaypoint] | None = Field(
+        default=None,
+        description=(
+            "Current plotted waypoints in traversal order, not a mission flight plan. "
+            "An empty list means no plotted course; null means unavailable."
+        ),
+    )
+
+
 class UnitCatalogResult(StrictModel):
     side_guid: NonEmptyStr
     side_name: str
@@ -2312,7 +2322,9 @@ class ContactEmissionResult(StrictModel):
 class LastDetectionResult(StrictModel):
     detector_guid: str | None = Field(default=None, exclude_if=_exclude_none)
     detect_sensor_guid: str | None = Field(default=None, exclude_if=_exclude_none)
-    age_seconds: float | None = Field(default=None, exclude_if=_exclude_none)
+    age_seconds: float | None = Field(
+        default=None, exclude_if=_exclude_none, description="Seconds since this detection."
+    )
     range_nm: float | None = Field(default=None, exclude_if=_exclude_none)
     special_mode: str | None = Field(default=None, exclude_if=_exclude_none)
 
@@ -2333,7 +2345,9 @@ class ContactBdaResult(StrictModel):
 
 
 class ContactDetailResult(ContactResult):
-    age_seconds: float | None
+    age_seconds: float | None = Field(
+        description="How long the contact has been known. For recency use last_detections[].age_seconds."
+    )
     area_of_uncertainty: list[LatLonResult]
     detection_by: DetectionByResult | None
     emissions: list[ContactEmissionResult]
@@ -2935,7 +2949,12 @@ class DoctrineWraResult(StrictModel):
     target_guid: NonEmptyStr
     level: str
     target_type: str | int | None = Field(default=None, exclude_if=_exclude_none)
-    entries: list[DoctrineWraEntryResult]
+    entries: list[DoctrineWraEntryResult] = Field(
+        description=(
+            "Rules returned for this selector. An empty list does not establish inheritance, "
+            "permission to fire, or a prohibition."
+        )
+    )
 
 
 class SpecialActionResult(StrictModel):

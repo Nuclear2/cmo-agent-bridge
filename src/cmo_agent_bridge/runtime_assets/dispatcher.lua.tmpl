@@ -2314,7 +2314,9 @@ local function unit_get_result(arguments)
     if unit == nil then
         error("unit was not found")
     end
-    return Json.object(unit_full_result(unit, text_or(arguments.unit_guid, "unknown-unit")))
+    local result = unit_full_result(unit, text_or(arguments.unit_guid, "unknown-unit"))
+    result.course = UnitRead.normalized_unit_course(safe_get(unit, { "course", "Course" }))
+    return Json.object(result)
 end
 
 local function read_unit_by_guid(unit_guid, label)
@@ -3625,7 +3627,7 @@ local function course_descriptor(arguments)
     return descriptor_course
 end
 
-local function normalized_unit_course(value)
+function UnitRead.normalized_unit_course(value)
     if value == nil or value == Json.null then
         return Json.null
     end
@@ -3636,7 +3638,8 @@ local function normalized_unit_course(value)
             seen = seen + 1
             local latitude = nullable_number(safe_get(waypoint, { "latitude", "Latitude" }))
             local longitude = nullable_number(safe_get(waypoint, { "longitude", "Longitude" }))
-            if latitude ~= Json.null and longitude ~= Json.null then
+            if latitude ~= Json.null and longitude ~= Json.null
+                and latitude >= -90 and latitude <= 90 and longitude >= -180 and longitude <= 180 then
                 indexed[#indexed + 1] = {
                     order = tonumber(key) or (#indexed + 1),
                     waypoint = {
@@ -3650,7 +3653,7 @@ local function normalized_unit_course(value)
             end
         end
     end)
-    if not ok or (seen > 0 and #indexed == 0) then
+    if not ok or #indexed ~= seen then
         return Json.null
     end
     table.sort(indexed, function(left, right) return left.order < right.order end)
@@ -3782,7 +3785,7 @@ local function unit_set_result(arguments)
         obey_emcon = nullable_boolean(
             safe_get(actual, { "obeyEMCON", "ObeyEMCON", "obeyemcon" })
         ),
-        course = normalized_unit_course(safe_get(actual, { "course", "Course" })),
+        course = UnitRead.normalized_unit_course(safe_get(actual, { "course", "Course" })),
     })
 end
 

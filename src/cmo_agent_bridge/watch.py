@@ -71,11 +71,31 @@ class WatchResult(Contract):
     reason: StopReason
     dialog: UiDialog | None = None
     elapsed_seconds: float
-    simulation_seconds: float | None
+    simulation_seconds: float | None = Field(
+        description="Sampled simulation time since the supplied checkpoint or first sample."
+    )
+    simulation_overshoot_seconds: float | None = Field(
+        description="Sampled seconds beyond the requested simulation budget, if known."
+    )
     samples: int
-    matched: list[Change]
-    messages: list[WatchMessage]
-    message_cursor: str | None
+    matched: list[Change] = Field(
+        description="Matching state changes only. A message-only match leaves this empty."
+    )
+    messages: list[WatchMessage] = Field(
+        description="Matching native messages only; these can be newer than the last sample."
+    )
+    message_cursor: str | None = Field(
+        description="Resume scanning after all inspected messages, including filtered-out ones."
+    )
+    log_replay_cursor: str | None = Field(
+        description=(
+            "Start of this watch's log scan. Pass to cmo_message_log_read for full visible "
+            "history from this point. Keep an independent log cursor across multiple watches."
+        )
+    )
+    filtered_message_count: int = Field(
+        ge=0, description="Visible messages skipped by the watch's text filter in this call."
+    )
     delta: SituationDelta | None
     pause_attempted: bool
     pause_verified: bool | None
@@ -145,6 +165,8 @@ async def watch(
     changes: list[Change] = []
     seen: list[Change] = []
     messages: list[WatchMessage] = []
+    log_replay_cursor = message_cursor
+    filtered_message_count = 0
     warnings: list[str] = []
     samples = 0
     simulation_seconds: float | None = None
@@ -167,7 +189,7 @@ async def watch(
         return True
 
     async def read_messages(side: str) -> None:
-        nonlocal message_cursor
+        nonlocal message_cursor, log_replay_cursor, filtered_message_count
         # Drain filtered pages without paying for an extra Lua exchange per page.
         # Each page is a bounded native log read. Keep the cursor at the last
         # returned page so a caller can continue even at the wall deadline.
@@ -175,6 +197,10 @@ async def watch(
             batch = await application.message_log_read(
                 side_name=side, cursor=message_cursor, page_size=25, include_unscoped=True
             )
+            # A cursorless read uses start="now": its empty page establishes the first
+            # forward cursor. Keep that position even across multiple filtered pages.
+            if log_replay_cursor is None:
+                log_replay_cursor = batch.next_cursor
             message_cursor = batch.next_cursor
             for note in batch.warnings:
                 if note not in warnings:
@@ -193,6 +219,8 @@ async def watch(
                             truncated=item.truncated,
                         )
                     )
+                else:
+                    filtered_message_count += 1
             if messages or not batch.has_more:
                 return
             await asyncio.sleep(0)
@@ -285,15 +313,27 @@ async def watch(
             )
     if len(seen) > 100:
         warnings.append("Only the first 100 matched changes are shown")
+    if filtered_message_count:
+        warnings.append(
+            "message_cursor advanced past filtered messages; use log_replay_cursor with "
+            "cmo_message_log_read to see the full player-visible log from this watch."
+        )
     return WatchResult(
         reason=reason,
         dialog=dialog,
         elapsed_seconds=round(monotonic() - start, 3),
         simulation_seconds=simulation_seconds,
+        simulation_overshoot_seconds=(
+            max(0.0, simulation_seconds - max_simulation_seconds)
+            if simulation_seconds is not None
+            else None
+        ),
         samples=samples,
         matched=seen[:100],
         messages=messages,
         message_cursor=message_cursor,
+        log_replay_cursor=log_replay_cursor,
+        filtered_message_count=filtered_message_count,
         delta=delta,
         pause_attempted=attempted,
         pause_verified=pause_verified,

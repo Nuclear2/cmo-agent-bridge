@@ -588,6 +588,53 @@ async def test_failed_high_rate_resume_uses_the_same_verified_safety_pause(
     assert actions == ["resume", "pause"]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows process identity fallback")
+def test_process_identity_without_path_still_checks_executable_and_start_time() -> None:
+    """Use this PowerShell child's own PID, never inspect CMO or access the desktop."""
+    powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+    if powershell is None:
+        pytest.skip("PowerShell is unavailable")
+    helper = Path(__file__).parents[2] / "src/cmo_agent_bridge/host_assets/ui_time_controller.ps1"
+    source = helper.read_text(encoding="utf-8")
+    native = source.split('Add-Type @"\n', 1)[1].split("public static class CmoForegroundWindow", 1)[0]
+    functions = source[source.index("function Get-CmoProcessIdentity"):source.index("function Get-UniqueControl")]
+    script = (
+        "$ErrorActionPreference='Stop'\n"
+        + 'Add-Type @"\n' + native + '\n"@\n'
+        + functions
+        + r"""
+        function Throw-UiFailure($Code, $Message, $Details) { throw $Code }
+        $self = Get-Process -Id $PID
+        $ProcessId = $PID
+        $ExpectedExecutable = $self.Path
+        $ExpectedCreateTimeUnixMs = ([DateTimeOffset]$self.StartTime).ToUnixTimeMilliseconds()
+        $normal = Get-CmoProcessIdentity $self
+        Update-TypeData -TypeName System.Diagnostics.Process -MemberType ScriptProperty `
+            -MemberName Path -Value { $null } -Force
+        $fallback = Get-CmoProcessIdentity $self
+        if ($null -ne $self.Path -or $fallback.Executable -ne $normal.Executable -or
+            $fallback.StartMs -ne $normal.StartMs) { throw 'Wrong fallback identity' }
+        $null = Assert-ProcessIdentity
+        foreach ($mode in 'time','path') {
+            if ($mode -eq 'time') { $ExpectedCreateTimeUnixMs++ }
+            else { $ExpectedCreateTimeUnixMs--; $ExpectedExecutable += '.wrong' }
+            try { $null = Assert-ProcessIdentity; throw 'accepted wrong identity' }
+            catch { if ($_.Exception.Message -ne 'PROCESS_IDENTITY_MISMATCH') { throw } }
+        }
+        [Console]::Out.Write('identity ok')
+    """
+    )
+    result = subprocess.run(
+        [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        timeout=20,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert result.stdout == b"identity ok"
+
+
 def test_packaged_helper_uses_semantic_controls_without_input_injection() -> None:
     script = (
         Path(__file__).parents[2]

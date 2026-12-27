@@ -49,7 +49,7 @@ from cmo_agent_bridge.operations.models import (
     DeleteUnitArgs,
     DestructivePreviewResult,
     MissionResult,
-    UnitResult,
+    UnitDetailResult,
 )
 from cmo_agent_bridge.operations.registry import (
     OperationContract,
@@ -1416,8 +1416,8 @@ class BridgeApplication:
             if operation == "unit.delete":
                 if type(public_arguments) is not DeleteUnitArgs:
                     raise TypeError("unit delete arguments must be exact")
-                result = UnitResult.model_validate(validated_result)
-                if type(result) is not UnitResult or result.guid != public_arguments.unit_guid:
+                result = UnitDetailResult.model_validate(validated_result)
+                if type(result) is not UnitDetailResult or result.guid != public_arguments.unit_guid:
                     raise ValueError("resolved unit GUID does not match delete arguments")
                 return DestructiveTarget(
                     guid=result.guid,

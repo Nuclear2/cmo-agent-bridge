@@ -433,6 +433,8 @@ async def test_watch_does_not_retry_or_change_time_on_read_error(
 async def test_watch_reasons_preserve_only_comparable_deltas() -> None:
     t = await _watch(_Host(_sample(), _sample(time_seconds=105.0)))
     assert t.reason == "simulation_limit" and t.simulation_seconds == 4 and t.samples == 2
+    assert t.simulation_overshoot_seconds == 2
+    assert t.log_replay_cursor is None and t.filtered_message_count == 0
     changed = await _watch(_Host(_sample(side_guid="R")), start=_sample())
     assert changed.reason == "session_changed" and changed.delta is None
     short = await _watch(
@@ -526,9 +528,44 @@ async def test_watch_reads_forward_through_filtered_native_pages_without_extra_l
         conditions=[WatchCondition(type="scenario_message", contains="hit")],
     )
     assert w.reason == "matched" and w.message_cursor == "p2"
+    assert not w.matched and w.log_replay_cursor == "p0" and w.filtered_message_count == 1
     assert len(host.reads) == 1 and [d["cursor"] for d in host.log_calls] == ["p0", "p1"]
     assert all(d["side_name"] == "Blue" and d["include_unscoped"] for d in host.log_calls)
     assert len(w.messages) == 1 and w.messages[0].text == "Event: HIT"
+
+
+async def test_filtered_watch_can_replay_every_skipped_record_after_timeout() -> None:
+    class WaitingHost(_Host):
+        async def read(self, scope: ObservationArgs) -> ObservationResult:
+            if not self.pending:
+                await asyncio.Event().wait()
+            return await super().read(scope)
+
+    host = WaitingHost(_sample())
+    host.pages = [_page("HIT: Missed by 227ft", f"p{i}", more=i < 5) for i in range(1, 6)]
+    w = await _watch(
+        host,
+        start=_sample(),
+        message_cursor="p0",
+        conditions=[WatchCondition(type="scenario_message", contains="destroyed")],
+        timeout=0.1,
+    )
+    assert w.reason == "wall_timeout" and not w.messages and not w.matched
+    assert w.log_replay_cursor == "p0" and w.message_cursor == "p5"
+    assert w.filtered_message_count == 5 and "log_replay_cursor" in w.warnings[-1]
+    assert not w.pause_attempted
+
+
+async def test_filtered_watch_without_cursor_keeps_the_initial_start_now_position() -> None:
+    host = _Host(_sample(), _sample(time_seconds=105.0))
+    initial = _page("", "start")
+    initial.items = []
+    host.pages = [initial, _page("other", "after")]
+    w = await _watch(host, conditions=[WatchCondition(type="scenario_message", contains="match")])
+    assert w.reason == "simulation_limit" and not w.messages
+    assert w.log_replay_cursor == "start" and w.message_cursor == "after"
+    assert w.filtered_message_count == 1
+    assert [d["cursor"] for d in host.log_calls] == [None, "start"]
 
 
 async def test_watch_keeps_native_evidence_on_modal_without_attempting_pause() -> None:

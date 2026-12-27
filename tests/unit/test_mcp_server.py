@@ -154,7 +154,7 @@ class _FakeApplication:
         status = self._submitted[request_id]
         return CancelQueuedOperationResult(operation=status, cancelled=False)
 
-    async def queue_summary(self) -> QueueSummary:
+    async def queue_summary(self, game_root: str | None = None) -> QueueSummary:
         return QueueSummary(
             queued=len(self._submitted),
             active=0,
@@ -3082,7 +3082,7 @@ async def test_tools_map_to_bridge_operations_and_return_structured_results() ->
     assert _structured_result(side_response) == sides
     assert _structured_result(side_losses_response) == side_losses
     assert _structured_result(unit_list_response) == units
-    assert _structured_result(unit_get_response) == unit
+    assert _structured_result(unit_get_response) == {**unit, "course": None}
     assert _structured_result(unit_combat_status_response) == combat_status
     assert _structured_result(unit_loadout_get_response) == loadout
     assert _structured_result(unit_engagement_options_response) == engagement_options

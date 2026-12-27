@@ -20,6 +20,11 @@ Choose the source **before touching the clock**:
 | Review a run that has ended | Diagnose, then use host-only `cmo_scenario_end_report_get`. Do not resume or rebind the finished run. |
 | Inspect or change the loaded scenario | Call `cmo_bridge_diagnose`. If not prepared, follow [setup](references/setup.md) and use `cmo_bridge_prepare` only with an idle bridge and the intended game root. Then check time and bind as below. |
 
+Before setup, `cmo_queue_status(game_root=...)` can check the intended installation without
+starting a worker. For a read-only session verify both write flags on `cmo_bridge_diagnose`;
+`policy_source=runtime` reports loaded values, while `configuration` reports saved settings.
+A policy change needs an idle restart. Clock and dialog actions are separate host controls.
+
 If the CMO tools are missing, check discovery first. If still unavailable, follow
 [references/setup.md](references/setup.md): absent tools mean the MCP server did not initialize
 or was not enabled. Do not run `cmo-bridge serve` in a separate terminal. After repairing
@@ -130,6 +135,9 @@ Read only the relevant guide, before doing that work:
   Use mission focus to track changing membership and coverage; use a short unit list for
   frequent checks on specific aircraft. Pass a separate native `message_cursor` only with a
   `scenario_message` condition. Read `reason`, `messages`, `dialog` and coverage even on pause.
+  Keep the full log's cursor independent: `message_cursor` skips nonmatches; replay this
+  scan with `log_replay_cursor`. A message-only match has `matched=[]`. Read the whole
+  line: `HIT: Missed` can describe a near miss, not a direct hit.
   Default to no automatic pause. Watches can overshoot or miss brief events. A lost contact
   does not establish a kill. See [examples and limits](references/mission-workflows.md).
 

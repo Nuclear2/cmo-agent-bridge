@@ -110,7 +110,14 @@ class QueuedOperationStatus(BaseModel):
     sequence: StrictInt = Field(ge=1)
     state: QueuedOperationState
     submitted_at_ms: StrictInt = Field(ge=0)
-    started_at_ms: StrictInt | None = Field(default=None, ge=0)
+    started_at_ms: StrictInt | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Only available while active; not retained in terminal records. "
+            "Use completed_at_ms minus submitted_at_ms for total queue-to-completion time."
+        ),
+    )
     completed_at_ms: StrictInt | None = Field(default=None, ge=0)
     result: JsonValue | None = None
     error: QueueError | None = None

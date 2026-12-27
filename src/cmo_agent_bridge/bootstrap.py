@@ -425,6 +425,25 @@ def _prepare_host_blocker(
     return detail
 
 
+def build_queue_reader(
+    *, game_root: Path | None = None, local_app_data: Path | None = None
+) -> QueueService:
+    """Inspect durable requests without deploying a release or starting its worker."""
+    _, _, paths = _loaded_config(game_root=game_root, local_app_data=local_app_data)
+    database = StateDatabase(paths.sqlite_file)
+    snapshot = create_runtime_snapshot()
+    catalog = ManifestCatalog(ReleaseBinding(snapshot=snapshot, registry=OPERATION_REGISTRY))
+    return QueueService(
+        root_key=paths.root_key,
+        registry=OPERATION_REGISTRY,
+        runtime_snapshot=snapshot,
+        allow_mutations=False,
+        session_store=SessionStore(database),
+        queue_store=OperationQueueStore(database),
+        ledger=RequestLedger(database, catalog),
+    )
+
+
 def build_application_runtime(
     *,
     game_root: Path | None = None,

@@ -95,12 +95,14 @@ See [workflow examples](mission-workflows.md). Use these tools for the verified 
 | `cmo_plan_apply` | One durable mutation | Same input; creates 1–8 new missions. Can stop partway. Check `result.verified` and per-step results. |
 | `cmo_mission_execution_get` | Live read | Page through actual members. Use `progress`, not raw entries which may include a flight and all its aircraft. |
 | `cmo_situation_delta` | Live read | Reuse the in-memory cursor with the same scope. Establish a fresh baseline after a reload or scope change. |
-| `cmo_watch` | Bounded live observation | OR of sampled changes. Only explicit `pause_on_match` requests a pause. Pass a separate native `message_cursor` only with `scenario_message`. Inspect `dialog` even if the native log is empty. |
+| `cmo_watch` | Bounded live observation | OR of sampled changes. Only explicit `pause_on_match` requests a pause. Use `message_cursor` only with `scenario_message`; it advances past nonmatches. Use `log_replay_cursor` for full-log replay. Check `messages` and `dialog` even if `matched` is empty. |
 
 ## Durable queue tools
 
-These tools operate on local SQLite queue state and remain usable while CMO is paused after the
-session binding has been established.
+Status, get and list read local SQLite without a Lua deployment, active session or worker.
+Use the configured root (or an explicit root for status). Waiting can start a worker; it is
+not a pre-install check. `started_at_ms` is only available while active. For a completed
+request use `completed_at_ms - submitted_at_ms` for total latency, including time queued.
 
 | Tool | Primary inputs | Use and boundary |
 |---|---|---|
@@ -108,7 +110,7 @@ session binding has been established.
 | `cmo_request_wait` | request UUID, non-negative timeout seconds | Wait locally for a terminal state; `timed_out=true` never cancels the request |
 | `cmo_request_list` | `limit=50`, optional `states`, sequence `cursor` | Newest-first pages; reuse `next_cursor` and the same filter for older pages, or explicitly use `limit=null` for all matches |
 | `cmo_request_cancel` | request UUID | Cancel only a request still in `queued`; an `active` or terminal request remains unchanged |
-| `cmo_queue_status` | none | Return historical counts plus `unresolved_quarantined`, `resolved_quarantined`, the current global `barrier_active` flag, and `active_barriers` with operation/class, Host state, queue state, source, and sequence evidence |
+| `cmo_queue_status` | optional game_root | Return historical counts plus `unresolved_quarantined`, `resolved_quarantined`, the current global `barrier_active` flag, and `active_barriers` with operation/class, Host state, queue state, source, and sequence evidence |
 
 For a pulse's complete pending set, use
 `cmo_request_list(states=["queued", "active"], limit=null)`, or page the same `states` filter until
@@ -166,7 +168,7 @@ All tools in this section are `CURRENT`. Their information use still depends on 
 
 | Tool | Primary inputs | Use and boundary |
 |---|---|---|
-| `cmo_bridge_diagnose` | none | Inspect saved game root and release-runtime readiness without contacting CMO |
+| `cmo_bridge_diagnose` | none | Check deployment and both write flags. Only `policy_source=runtime` confirms loaded policy. Restart on `policy_restart_required` |
 | `cmo_bridge_status` | optional accepted lineage | Read build, runtime identity, bridge health, polling state, and scenario lineage; success establishes the session binding required for queued mutations |
 | `cmo_time_get_state` | none | Host-only run state, compression and pending `dialog`. A recognized modal can return `blocked` with null rate. No polling or handshake. |
 | `cmo_dialog_acknowledge` | exact current `dialog_id` from `dialog.id` | Host-only UI change during authorized play/testing. Read the notice first. `close` / `read_all_and_close` returns all pages in `dialog.messages` without resuming; `scenario_end` / `ok` leads to the end report. No action when `allowed_action` is null. |
@@ -185,20 +187,20 @@ All tools in this section are `CURRENT`. Their information use still depends on 
 | `cmo_unit_catalog` | exactly one side selector; optional type/name filter, page size, opaque cursor | Fast friendly-force index for stable GUID/name/type selection; use first for a large-side assessment |
 | `cmo_unit_overview` | exactly one side selector; optional GUID subset, type/name filter, `page_size` 1..50 (default 40), opaque cursor | Return paged native CMO unit text for Agent assessment; follow `next_cursor`, and treat the text as a content plane rather than a stable mutation schema |
 | `cmo_unit_list` | one side selector, filters, paging | Legacy full structured browse; expensive on large sides, so use only when that projection is explicitly required; adversary use is author or umpire only |
-| `cmo_unit_get` | GUID, or side plus name | Read full projected unit detail |
+| `cmo_unit_get` | GUID, or side plus name | Read full detail with current ordered `course`: [] means none, null unknown. Unlike a mission flight plan. |
 | `cmo_unit_operational_status_batch` | 1..20 unique unit GUIDs | Read narrow operational status for selected catalog candidates in one bounded batch |
 | `cmo_unit_combat_status_get` | unit GUID | Read actual damage, fuel quantities, readiness or airborne time, loadout ID, and engagement state |
 | `cmo_unit_loadout_get` | unit GUID | Read current aircraft loadout and carried weapon quantities |
 | `cmo_unit_inventory_get` | unit GUID | Read sensors, mounts, magazines, cargo, and component or weapon state |
 | `cmo_unit_engagement_options_get` | observing side GUID, attacker unit GUID, contact GUID; optional weapon DBID, mount DBID, quantity | Screen all carried weapons or one intended salvo against immediate loadout/mount quantity, observer-side contact domain and geometry, and nominal database range; `appears_possible` is not a complete firing solution |
 | `cmo_contact_list` | observing side, filters, paging | Browse contacts exactly as one side observes them |
-| `cmo_contact_get` | observing side, contact GUID | Read age, uncertainty, classification, detections, emissions, BDA, and combat relationships |
+| `cmo_contact_get` | observing side, contact GUID | Read classification, uncertainty, detections, emissions and BDA. Top-level `age_seconds` is time known; `last_detections[].age_seconds` is time since each detection. |
 | `cmo_contact_weapon_allocations_get` | observing side, contact GUID | Inspect allocations already made against one contact |
 | `cmo_mission_list` | one side selector, class filter, paging | Browse one side's ordinary missions, task pools, and packages |
 | `cmo_mission_get` | one side selector, mission GUID or name | Read category, parent/children, class, assignments, targets, zones, schedule, AAR, and supported options |
 | `cmo_mission_flight_plan_list` | side GUID, mission GUID | Read mission takeoff/TOT values, generated flights, and their waypoint courses |
 | `cmo_doctrine_get` | side, mission, or unit selector; actual flag | Read explicit or effective projected doctrine and EMCON |
-| `cmo_doctrine_wra_get` | doctrine scope, weapon, target type | Read WRA salvo, shooters, firing range, and self-defence range |
+| `cmo_doctrine_wra_get` | scope, contact or target type, optional weapon | Read returned rules. Empty `entries` does not prove inheritance, permission or prohibition. |
 | `cmo_special_action_list` | side, paging | List existing player-facing special actions |
 | `cmo_score_get` | side | Read the side's current victory-point score |
 
@@ -261,8 +263,9 @@ active Lua poll for each read. `cmo_message_log_read` filters side prefixes case
 the exact caller-supplied side name and, by default, also returns all CMO player-visible unprefixed
 records, including terminal, jammer, decoy, and system messages. It keeps the existing JSON entry
 shape, places the plain-text projection in `text` with `side_name=null`, and adds no classification.
-`HIT` confirms impact, not damage, destruction, kill credit, or either side's identity; correlate
-all unprefixed content with player-known units, contacts, and allocations. With no cursor,
+Read the whole message. For instance, `HIT: Missed` can describe a near miss whose explosion
+affected a unit. The prefix alone cannot confirm a direct hit, damage, destruction or kill
+credit. Correlate unprefixed content with player-known units, contacts, BDA and allocations. With no cursor,
 `start="now"` returns no history and places the cursor at the last complete record; subsequent calls
 return new complete records. Preserve `next_cursor` even when `has_more=false`. Use
 `start="recent"` only as an explicit recovery path: CMO's timestamp file spans the GUI process, so
