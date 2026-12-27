@@ -254,7 +254,8 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 想知道「刚才发生了什么」，让 Agent 在操作前用 `cmo_situation_delta` 记一个检查点，事后用
 同一个游标比较。想等到出现某种变化再看，则用 `cmo_watch`。它只在这次调用期间采样，默认不会
 暂停或改变倍速。高倍速下可能跨过指定时刻，短暂变化也可能落在两次采样之间。
-筛选消息时，`message_cursor` 用来继续等，`log_replay_cursor` 用来从本次起点回看完整的玩家可见日志。
+按关键词等消息时，`message_cursor` 会越过不匹配的记录。想留着复盘，就另外保存原生日志的
+游标。当前源码还会返回 `log_replay_cursor`，用它可以从本次观察的起点回读。
 [调用示例](plugins/cmo-agent-bridge/skills/operate-cmo/references/mission-workflows.md)
 
 ## 写操作与暂停
@@ -287,8 +288,11 @@ pulse 才会返回成功。
 己方消息，以及 CMO 对玩家可见但未附阵营前缀的全部信息，包括武器终端、干扰、诱饵和系统记录；这在
 CMO 暂停时也有效。无前缀信息沿用现有 JSON 条目结构，在 `text` 中返回原有纯文本投影并以
 `side_name=null` 标识，不增加额外分类字段；需结合己方单位、接触目标和武器分配再判断双方身份。
-`HIT` 只能证明命中，不能单独证明毁伤、击毁或战果归属。只有丢失游标或首次接手时需要追溯已发生消息的显式恢复才使用
-`start="recent"`，因为同一个 CMO 进程的日志文件可能包含之前加载过的想定内容。bridge 不会调用
+看到 `HIT` 要读完整条消息。比如 `HIT: Missed …` 可能说的是弹着点有偏差，但爆炸波及了目标。
+是否直接命中、造成多大毁伤、是否击毁，要结合正文和后续观测判断。
+
+只有丢失游标或首次接手、需要追溯消息时才用 `start="recent"`。同一个 CMO 进程的日志文件
+可能包含之前加载过的想定内容。bridge 不会调用
 `SetScenarioMessageLogPath`，也不会接管或搬走游戏自己的日志。
 
 正在运行、只需改变倍率时，优先使用已有的 `cmo_scenario_time_compression_set(code=...)` Lua 队列
