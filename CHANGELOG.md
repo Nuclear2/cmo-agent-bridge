@@ -2,6 +2,14 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## [0.11.1] - 2026-12-27 (Preview)
+
+- 修复关闭 CMO 消息后偶发的时控失败。Windows 有时会把同一进程的临时窗口当作主窗，
+  导致读不到播放键、无法恢复倍率。现在按游戏进程和 `MainForm` 定位，再核对播放或暂停键
+  和倍率框。操作后和异常复停时也会核对原窗口。
+
+[Steam 版实机验证](docs/validation-0.11.1.md)
+
 ## [0.11.0] - 2026-12-27 (Preview)
 
 - 新增只读地形工具 `cmo_terrain_point` 和 `cmo_terrain_batch`。一次最多取 100 个点，

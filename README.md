@@ -12,7 +12,7 @@
 
 ![CMO Agent Bridge：在 Windows 上连接 Agent 与 Command: Modern Operations](docs/assets/cmo-agent-bridge-cover.png)
 
-[下载 v0.11.0](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.11.0) ·
+[下载 v0.11.1](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.11.1) ·
 [快速上手](docs/quickstart.md) ·
 [各框架安装](docs/frameworks/README.md) ·
 [CMO Lua API](https://commandlua.github.io/)
@@ -34,8 +34,8 @@ ROE、时间限制与胜负标准，再开始态势评估和部署；其他阵�
 单位深读战备、载荷和库存。这样既能看清数百个单位的整体编成，也不会把时间和上下文浪费在无关
 单位的完整字段上。
 
-> **v0.11.0 预览版。** 新功能在 Windows、CMO Build 1900.27 上用想定副本测试。
-> [查看实测结果和已知限制](docs/validation-0.11.0.md)。
+> **v0.11.1 预览版。** 已在 Windows、CMO Build 1900.27 上用想定副本验证关闭消息后的时控。
+> [查看实测结果和已知限制](docs/validation-0.11.1.md)。
 
 ## 你可以直接这样说
 
@@ -91,7 +91,7 @@ uv --version
 $installer = Join-Path $env:TEMP "install-codex-desktop.ps1"
 Invoke-WebRequest `
   -UseBasicParsing `
-  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.11.0/install-codex-desktop.ps1" `
+  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.11.1/install-codex-desktop.ps1" `
   -OutFile $installer
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
 ```
@@ -143,7 +143,7 @@ OpenCode、Cursor、Qoder 和通用 MCP 客户端的配置见[各框架安装](d
 插件仍固定使用同版本 wheel：
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.11.0/cmo_agent_bridge-0.11.0-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.11.1/cmo_agent_bridge-0.11.1-py3-none-any.whl"
 ```
 
 升级已有安装时，先用旧/当前版本确认 `cmo_queue_status` 中 `queued=0`、`active=0`，并让 worker
@@ -387,6 +387,7 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 - [安装、升级与卸载](docs/installation.md)
 - [各 Agent 框架配置](docs/frameworks/README.md)
 - [地形采样：单点与批量查询](docs/spatial-queries.md)
+- [0.11.1 实机验证](docs/validation-0.11.1.md)
 - [0.11.0 实机验证](docs/validation-0.11.0.md)
 - [0.10.1 实机验证](docs/validation-0.10.1.md)
 - [0.10.0 实机验证](docs/validation-0.10.0.md)
@@ -398,8 +399,8 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 
 ## 项目状态
 
-- 当前版本：[`v0.11.0 Preview`](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.11.0)
-- 已验证环境：Windows；0.11.0 新功能在 CMO Build 1900.27 测试，历史版本也测试过 Build 1868
+- 当前版本：[`v0.11.1 Preview`](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.11.1)
+- 已验证环境：Windows；0.11.1 在 CMO Build 1900.27 测试，历史版本也测试过 Build 1868
 - Python：3.12，由 `uv` 隔离管理
 - 许可证：[MIT](LICENSE)
 

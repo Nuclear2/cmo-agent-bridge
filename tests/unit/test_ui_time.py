@@ -635,6 +635,101 @@ def test_process_identity_without_path_still_checks_executable_and_start_time() 
     assert result.stdout == b"identity ok"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows UI Automation main form selection")
+def test_time_control_finds_game_form_when_windows_reports_same_process_popup() -> None:
+    """Run the shipped resolver against fake top-level windows, without accessing a desktop."""
+    powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+    if powershell is None:
+        pytest.skip("PowerShell is unavailable")
+    helper = Path(__file__).parents[2] / "src/cmo_agent_bridge/host_assets/ui_time_controller.ps1"
+    source = helper.read_text(encoding="utf-8")
+    assert ".MainWindowHandle" not in source
+    functions = source[
+        source.index("function Resolve-CmoMainWindow") : source.index("function Get-StateClassification")
+    ]
+    script = (
+        "$ErrorActionPreference='Stop'\nSet-StrictMode -Version Latest\n"
+        "Add-Type -AssemblyName UIAutomationClient\nAdd-Type -AssemblyName UIAutomationTypes\n"
+        + functions
+        + r"""
+        $ProcessId = 123
+        $ExpectedCreateTimeUnixMs = 0
+        function Write-Phase {}
+        function Assert-ProcessIdentity { @{ MainWindowHandle = [IntPtr]22 } }
+        function Get-CmoTopLevelWindows { $script:windows }
+        function Read-CmoDialog { @{ type = "unknown" } }
+        function Throw-UiFailure($Code, $Message, $Details) { throw $Code }
+        function Get-UniqueControl($Root, $AutomationId, $ControlType) {
+            if ($AutomationId -ne "TimeComboBox" -or !$Root.combo) { throw 'NO_COMBO' }
+            return $Root.combo
+        }
+        function Get-RunControl($Root) {
+            if (!$Root.run) { throw 'NO_BUTTON' }
+            return $Root.run
+        }
+        function Form($number, $id, $combo, $run) {
+            $root = [pscustomobject]@{
+                combo = $combo; run = $run
+                Current = @{ Name = ""; IsEnabled = $true }
+            }
+            $root | Add-Member ScriptMethod FindFirst {
+                param($scope, $condition)
+                if ($condition.Value -ne 'TimeComboBox') { throw 'wrong search' }
+                return $this.combo
+            }
+            @{ pid = 123; handle = [IntPtr]$number; native_handle = $number
+               automation_id = $id; type = [Windows.Automation.ControlType]::Window
+               framework = 'WinForm'; root = $root }
+        }
+        function ExpectError($code, $expected = 0) {
+            try { $null = Get-WindowContext -ExpectedHandle $expected; throw 'unexpected success' }
+            catch { if ($_.Exception.Message -ne $code) { throw } }
+        }
+        $popup = Form 22 "NewMessageForm" $null $null
+        $game = Form 11 "MainForm" "15x" "PlayButton"
+        $other = Form 33 "MainForm" "1x" "PauseButton"
+        $other.pid = 456
+        $windows = @($popup, $other, $game)
+        $before = Get-WindowContext
+        if ($before.handle -ne 11 -or $before.combo -ne '15x' -or
+            $before.run_control -ne 'PlayButton') { throw 'selected a different window' }
+        $popup.automation_id = $game.automation_id = ''
+        $windows = @($game, $popup)
+        $after = Get-WindowContext -ExpectedHandle $before.handle
+        if ($after.handle -ne 11) { throw 'missed unnamed game form' }
+        $game.root.Current.IsEnabled = $false
+        ExpectError 'MODAL_WINDOW'
+        $game.root.Current.IsEnabled = $true
+        ExpectError 'WINDOW_IDENTITY_MISMATCH' 22
+        $other.pid = 123
+        $other.automation_id = ''
+        $windows = @($other, $game)
+        ExpectError 'WINDOW_AMBIGUOUS'
+        $game.automation_id = $other.automation_id = 'MainForm'
+        ExpectError 'WINDOW_AMBIGUOUS'
+        $game.native_handle = 55
+        $popup.type = [Windows.Automation.ControlType]::Pane
+        $windows = @($popup, $game)
+        ExpectError 'WINDOW_NOT_FOUND'
+        $game.native_handle = 11
+        $game.root.run = $null
+        ExpectError 'NO_BUTTON'
+        $game.root.combo = $null
+        ExpectError 'NO_COMBO'
+        [Console]::Out.Write('resolver ok')
+    """
+    )
+    result = subprocess.run(
+        [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        timeout=15,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert result.stdout == b"resolver ok"
+
+
 def test_packaged_helper_uses_semantic_controls_without_input_injection() -> None:
     script = (
         Path(__file__).parents[2]

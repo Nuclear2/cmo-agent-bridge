@@ -178,6 +178,27 @@ public static class CmoForegroundWindow
             GetWindowProcessId(windowHandle) == processId;
     }
 
+    private delegate bool EnumProc(IntPtr hwnd, IntPtr param);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EnumWindows(EnumProc callback, IntPtr param);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
+
+    // Filter by PID before asking UI Automation about any window.
+    public static IntPtr[] VisibleWindows(uint processId)
+    {
+        var handles = new System.Collections.Generic.List<IntPtr>();
+        if (!EnumWindows(delegate(IntPtr hwnd, IntPtr param) {
+            if (IsWindowVisible(hwnd) && GetWindowProcessId(hwnd) == processId)
+                handles.Add(hwnd);
+            return true;
+        }, IntPtr.Zero))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return handles.ToArray();
+    }
+
     public static bool TrySetForegroundWindowFromProcess(
         IntPtr targetWindow,
         uint expectedForegroundProcessId
@@ -394,25 +415,75 @@ function Read-CmoDialog {
     }
 }
 
-function Get-WindowContext {
-    Write-Phase "process_identity"
-    [Diagnostics.Process]$process = Assert-ProcessIdentity
-    $process.Refresh()
-    $handle = $process.MainWindowHandle
-    if ($handle -eq [IntPtr]::Zero) {
-        Throw-UiFailure `
-            -Code "WINDOW_NOT_FOUND" `
-            -Message "The selected CMO process has no accessible main window." `
-            -Details @{ pid = $ProcessId }
+function Get-CmoTopLevelWindows {
+    foreach ($handle in [CmoForegroundWindow]::VisibleWindows($ProcessId)) {
+        try {
+            $root = [Windows.Automation.AutomationElement]::FromHandle($handle)
+            if ($null -ne $root) {
+                $info = $root.Current
+                @{
+                    handle = $handle; root = $root
+                    pid = $info.ProcessId; automation_id = $info.AutomationId
+                    type = $info.ControlType; native_handle = $info.NativeWindowHandle
+                    framework = $info.FrameworkId
+                }
+            }
+        }
+        catch {
+            # A tooltip or combo popup can disappear between enumeration and UIA.
+            if ([CmoForegroundWindow]::IsWindowOwnedByProcess($handle, $ProcessId)) { throw }
+        }
     }
+}
 
+function Resolve-CmoMainWindow {
+    param([IntPtr]$ExpectedHandle = [IntPtr]::Zero)
+
+    # Windows can designate a transient CMO popup as the process's main HWND.
+    # Do not filter on IsEnabled: a disabled main form signals a modal dialog.
     Write-Phase "window_context"
-    $root = [Windows.Automation.AutomationElement]::FromHandle($handle)
-    if ($null -eq $root -or $root.Current.ProcessId -ne $ProcessId) {
-        Throw-UiFailure `
-            -Code "WINDOW_IDENTITY_MISMATCH" `
-            -Message "The CMO main window does not belong to the selected process." `
-            -Details @{ pid = $ProcessId; window_handle = $handle.ToInt64() }
+    $windows = @(Get-CmoTopLevelWindows)
+    $forms = @($windows | Where-Object {
+        $_.pid -eq $ProcessId -and
+        $_.type -eq [Windows.Automation.ControlType]::Window -and
+        $_.native_handle -eq $_.handle.ToInt64()
+    })
+    $main = @($forms | Where-Object { $_.automation_id -ceq "MainForm" })
+    if ($main.Count -eq 0) {
+        # The .NET UIA provider can expose WinForms with a blank AutomationId.
+        # When several are open, only consider the form hosting the time combo.
+        $main = @($forms | Where-Object { !$_.automation_id -and $_.framework -eq "WinForm" })
+        if ($main.Count -gt 1) {
+            $condition = [Windows.Automation.PropertyCondition]::new(
+                [Windows.Automation.AutomationElement]::AutomationIdProperty, "TimeComboBox"
+            )
+            $main = @($main | Where-Object {
+                $null -ne $_.root.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
+            })
+        }
+    }
+    if ($main.Count -ne 1) {
+        $code = if ($main.Count -eq 0) { "WINDOW_NOT_FOUND" } else { "WINDOW_AMBIGUOUS" }
+        Throw-UiFailure -Code $code `
+            -Message "The selected CMO process did not expose exactly one visible MainForm." `
+            -Details @{
+                pid = $ProcessId; window_count = $windows.Count; main_form_count = $main.Count
+                windows = @($windows | ForEach-Object {
+                    @{ handle = $_.handle.ToInt64(); native_handle = $_.native_handle
+                       automation_id = $_.automation_id; type = $_.type.ProgrammaticName
+                       pid = $_.pid; framework = $_.framework }
+                })
+            }
+    }
+    $handle = $main[0].handle
+    $root = $main[0].root
+    if ($ExpectedHandle -ne [IntPtr]::Zero -and $handle -ne $ExpectedHandle) {
+        Throw-UiFailure -Code "WINDOW_IDENTITY_MISMATCH" `
+            -Message "CMO's main window changed during UI time control." `
+            -Details @{
+                original_window_handle = $ExpectedHandle.ToInt64()
+                observed_window_handle = $handle.ToInt64()
+            }
     }
     if (-not $root.Current.IsEnabled) {
         $blocked = @{
@@ -428,11 +499,22 @@ function Get-WindowContext {
             -Details $blocked
     }
 
-    $runControl = Get-RunControl -Root $root
+    return $main[0]
+}
+
+function Get-WindowContext {
+    param([IntPtr]$ExpectedHandle = [IntPtr]::Zero)
+
+    Write-Phase "process_identity"
+    $process = Assert-ProcessIdentity
+    $window = Resolve-CmoMainWindow -ExpectedHandle $ExpectedHandle
+    $handle = $window.handle
+    $root = $window.root
     $combo = Get-UniqueControl `
         -Root $root `
         -AutomationId "TimeComboBox" `
         -ControlType ([Windows.Automation.ControlType]::ComboBox)
+    $runControl = Get-RunControl -Root $root
     return [ordered]@{
         process = $process
         root = $root
@@ -1181,26 +1263,13 @@ try {
     if ($Action -eq "get") {
         # A read needs no second full control-tree search. Retain the identity check.
         Write-Phase "verify_read_identity"
-        $identity = Assert-ProcessIdentity
-        $identity.Refresh()
-        if ($identity.MainWindowHandle -ne $originalHandle) {
-            Throw-UiFailure -Code "WINDOW_IDENTITY_MISMATCH" `
-                -Message "CMO's main window changed during the state read."
-        }
+        $null = Assert-ProcessIdentity
+        $null = Resolve-CmoMainWindow -ExpectedHandle $originalHandle
         $verified = $context
     }
     else {
         Write-Phase "verify_action_context"
-        $verified = Get-WindowContext
-    }
-    if ($verified.handle -ne $originalHandle) {
-        Throw-UiFailure `
-            -Code "WINDOW_IDENTITY_MISMATCH" `
-            -Message "CMO's main window changed during UI time control." `
-            -Details @{
-                original_window_handle = $originalHandle.ToInt64()
-                observed_window_handle = $verified.handle.ToInt64()
-            }
+        $verified = Get-WindowContext -ExpectedHandle $originalHandle
     }
     $snapshot = Get-Snapshot -Context $verified
     if ($snapshot.state -eq "paused") {
@@ -1254,9 +1323,9 @@ catch {
         $primaryDetails["action_may_have_applied"] = $true
         $primaryDetails["safety_pause_attempted"] = $true
         try {
-            $recovery = Get-WindowContext
+            $recovery = Get-WindowContext -ExpectedHandle $originalHandle
             Ensure-RunState -Root $recovery.root -ExpectedState "paused"
-            $recoveryVerified = Get-WindowContext
+            $recoveryVerified = Get-WindowContext -ExpectedHandle $originalHandle
             $recoveryState = Get-RunState -RunControl $recoveryVerified.run_control
             $primaryDetails["safety_pause_verified"] = ($recoveryState -eq "paused")
             if ($recoveryState -eq "paused") {
