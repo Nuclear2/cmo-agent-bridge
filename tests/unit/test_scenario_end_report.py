@@ -570,6 +570,8 @@ async def test_registered_tool_reads_locally_after_end(tmp_path: Path) -> None:
     assert tool.annotations is not None and tool.annotations.readOnlyHint
     assert tool.description is not None
     assert "clicks OK" in tool.description
+    assert "cmo_time_get_state" in tool.description
+    assert "cmo_dialog_acknowledge" in tool.description
     assert "without resuming or re-handshaking" in tool.description
     result = await server.call_tool(tool.name, {})
     assert "available" in str(result)
