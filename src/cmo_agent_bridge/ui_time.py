@@ -11,8 +11,10 @@ from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from importlib.resources import as_file, files
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from cmo_agent_bridge.errors import BridgeError, ErrorCode
 from cmo_agent_bridge.transports.file_bridge.process_guard import (
@@ -22,6 +24,25 @@ from cmo_agent_bridge.transports.file_bridge.process_guard import (
     require_single_instance,
     windows_paths_equal,
 )
+
+
+class UiDialog(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    id: str | None = Field(pattern=r"^[0-9a-f]{64}$")
+    type: Literal["message", "scenario_end", "unknown"]
+    title: str
+    text: str | None
+    message_count: int = Field(ge=0)
+    allowed_action: Literal["close", "read_all_and_close", "ok"] | None
+    messages: list[str] | None = None
+
+
+class DialogAcknowledgement(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    closed: Literal[True]
+    dialog: UiDialog
 
 
 class SimulationRunState(StrEnum):
@@ -59,6 +80,7 @@ class UiTimeState:
     rate: TimeRate
     window_handle: int
     window_title: str
+    dialog: UiDialog | None = None
 
     @property
     def multiplier(self) -> int | None:
@@ -220,6 +242,8 @@ def _parse_error_payload(
 
 
 def _parse_success_payload(payload: dict[str, object], process: ProcessInfo) -> UiTimeState:
+    payload = payload.copy()
+    raw_dialog = payload.pop("dialog", None)
     _require_exact_keys(
         payload,
         {
@@ -292,12 +316,17 @@ def _parse_success_payload(payload: dict[str, object], process: ProcessInfo) -> 
             "UI helper returned contradictory time-compression values",
             details={"rate_code": rate.value, "rate_multiplier": rate_multiplier},
         )
+    try:
+        dialog = UiDialog.model_validate(raw_dialog) if raw_dialog is not None else None
+    except ValidationError as error:
+        raise _bridge_failure("CMO UI helper returned an invalid dialog", cause=error)
     return UiTimeState(
         process=process,
         state=state,
         rate=rate,
         window_handle=cast(int, window_handle),
         window_title=cast(str, window_title),
+        dialog=dialog,
     )
 
 
@@ -324,6 +353,19 @@ class UiTimeController:
 
     async def get_state(self) -> UiTimeState:
         return await self._execute("get")
+
+    async def acknowledge_dialog(self, dialog_id: str) -> DialogAcknowledgement:
+        async with self._lock:
+            payload, _ = await self._call_helper("acknowledge-dialog", dialog_id=dialog_id)
+            try:
+                result = DialogAcknowledgement.model_validate(
+                    {k: v for k, v in payload.items() if k != "ok"}
+                )
+            except ValidationError as error:
+                raise _bridge_failure("Invalid CMO dialog acknowledgement", cause=error)
+            if result.dialog.id != dialog_id or not result.dialog.allowed_action:
+                raise _bridge_failure("CMO returned a different dialog acknowledgement")
+            return result
 
     async def pause(self) -> UiTimeState:
         return await self._execute("pause")
@@ -363,8 +405,15 @@ class UiTimeController:
                     pass
                 raise
             except Exception as error:
+                # The desktop helper can observe a new notice immediately after Play.
+                # Do not invoke Pause a second time, or lose the notice to a modal error.
+                if isinstance(error, BridgeError) and (
+                    error.details.get("safety_pause_verified") is True
+                    or error.details.get("helper_code") in ("DIALOG_PENDING", "MODAL_WINDOW")
+                ):
+                    raise
                 try:
-                    await self._execute_unlocked("pause")
+                    paused = await self._execute_unlocked("pause")
                 except Exception as pause_error:
                     raise _bridge_failure(
                         "CMO may still be running after a failed transition to running",
@@ -379,6 +428,8 @@ class UiTimeController:
                     )
                 if isinstance(error, BridgeError):
                     details = error.details.copy()
+                    if paused.dialog:
+                        details["dialog"] = paused.dialog.model_dump(mode="json")
                     details.update(
                         {
                             "action_may_have_applied": True,
@@ -399,6 +450,12 @@ class UiTimeController:
         *,
         rate: TimeRate | None = None,
     ) -> UiTimeState:
+        payload, process = await self._call_helper(action, rate=rate)
+        return _parse_success_payload(payload, process)
+
+    async def _call_helper(
+        self, action: str, *, rate: TimeRate | None = None, dialog_id: str | None = None
+    ) -> tuple[dict[str, object], ProcessInfo]:
         started_at = time.monotonic()
         trace_id = uuid4().hex
         process = require_single_instance(self._process_inspector, self._command_exe)
@@ -436,6 +493,8 @@ class UiTimeController:
                 ]
                 if rate is not None:
                     command.extend(("-RateCode", str(rate.value)))
+                if dialog_id is not None:
+                    command.extend(("-DialogId", dialog_id))
                 result = await self._runner(
                     command,
                     cwd=process.executable.parent,
@@ -509,4 +568,4 @@ class UiTimeController:
                 "CMO UI time helper wrote unexpected diagnostic output",
                 details={"stderr": stderr},
             )
-        return _parse_success_payload(payload, process)
+        return payload, process

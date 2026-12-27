@@ -1,6 +1,6 @@
 # 安装、升级与卸载
 
-> `v0.10.0` 是 **Preview / GitHub Pre-release**，不是稳定正式版。请先备份想定，并优先在测试副本
+> `v0.10.1` 是 **Preview / GitHub Pre-release**，不是稳定正式版。请先备份想定，并优先在测试副本
 > 上验证当前 CMO build、任务流程和写操作。
 
 ## 推荐方案：安装 Release wheel
@@ -31,10 +31,10 @@ uv --version
 若 `uv` 安装后当前终端仍找不到它，关闭并重新打开 PowerShell。其他官方安装方式见
 [uv installation](https://docs.astral.sh/uv/getting-started/installation/)。
 
-### 安装 v0.10.0 Preview
+### 安装 v0.10.1 Preview
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.0/cmo_agent_bridge-0.10.0-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.1/cmo_agent_bridge-0.10.1-py3-none-any.whl"
 uv tool install --python 3.12 $wheel
 uv tool update-shell
 ```
@@ -136,7 +136,8 @@ Scoring Log。Build 1900.27 已实测另存重载、单个空阵营、自然到�
 仍待实机验证。主机以有效文件确认报告可读，不从导出函数的返回数推断成功。
 缺失报告返回 unavailable，不代表零损失、未结束或可安全继续推进。
 以上两种结束方式，都在点完 **Scenario End → OK** 后才触发记录。
-因此通知未确认时可能暂时没有文件；请玩家点 OK 后再读，不要重新握手或释放时间。插件不自动关弹窗。
+因此通知未确认时可能暂时没有文件；Agent 可在受托推演时确认识别到的终局提示，或请玩家点 OK
+后再读，不要重新握手或释放时间。
 读取按最后成功握手的 activation 匹配，不按最新文件时间猜场次，也不实时核验当前界面加载的想定。
 结束后不要再握手取报告；换想定后按正常接入流程重新绑定。CLI 备用读取为
 `cmo-bridge scenario-end-report`，同样不依赖 Lua 轮询。
@@ -151,7 +152,8 @@ Scoring Log。Build 1900.27 已实测另存重载、单个空阵营、自然到�
 Regular Time trigger 只在想定时间推进时执行。游戏暂停时，普通 mutation 会留在本地持久 FIFO
 队列中。MCP server 提供三项 Windows 主机侧时间控制：
 
-- `cmo_time_get_state()`：读取暂停/运行状态和当前倍率；
+- `cmo_time_get_state()`：读取暂停/运行状态、当前倍率和待处理的通知；模态弹窗遮挡时可能返回
+  `blocked`，此时倍率未知；
 - `cmo_time_set(state, rate_code?)`：幂等地暂停、恢复或选择倍率；`rate_code` 0–3 对应 1x、2x、
   5x、15x，4–5 是一秒与五秒粗粒度火焰模式，实际速度取决于机器性能；
 - `cmo_simulation_pulse(request_ids?, handshake?, accept_lineage_id?, timeout_seconds?)`：仅在想定已经
@@ -177,7 +179,9 @@ UI 状态切换仍使用 `cmo_time_set`。
 时间工具需要 MCP server 与 CMO 位于同一交互式 Windows 会话，且只有一个可明确识别的 CMO
 主窗口。它们使用语义 UI Automation，不发送全局键鼠输入；CMO 仍可能在按钮调用时短暂出现在
 前台，bridge 只会尽力恢复原前台窗口。阻塞主窗口的 modal 对话框或无法验证的 UI 状态会导致
-工具 fail closed，此时再请用户手动处理。
+时间控制停止。用 `cmo_dialog_acknowledge(dialog_id=dialog.id)` 可在后台确认已识别的新消息和
+终局通知。普通消息的完整各页在返回的 `dialog.messages` 里，关闭后仍保持暂停。
+参考[弹窗处理](../README.md#突然停表时先看弹窗)。其余对话框由玩家处理。
 
 mutation 工具返回 `QueuedOperationReceipt`。用其中的 `request_id` 调用 `cmo_request_get` 或
 `cmo_request_wait` 取得最终结果；等待超时不会取消请求。`cmo_request_list` 和 `cmo_queue_status`
@@ -195,7 +199,7 @@ binding 不一致时，旧请求会被拒绝或隔离，不会跨想定执行。
 $installer = Join-Path $env:TEMP "install-codex-desktop.ps1"
 Invoke-WebRequest `
   -UseBasicParsing `
-  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.0/install-codex-desktop.ps1" `
+  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.1/install-codex-desktop.ps1" `
   -OutFile $installer
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
 ```
@@ -259,11 +263,11 @@ MCP server 提供工具，skill 提供如何评估、规划和安全使用这些
 plugin marketplace，可下载 Release 中的独立 Skill 包：
 
 ```powershell
-$skillZip = Join-Path $env:TEMP "operate-cmo-skill-0.10.0.zip"
-$skillRoot = Join-Path $env:TEMP "operate-cmo-skill-0.10.0"
+$skillZip = Join-Path $env:TEMP "operate-cmo-skill-0.10.1.zip"
+$skillRoot = Join-Path $env:TEMP "operate-cmo-skill-0.10.1"
 Invoke-WebRequest `
   -UseBasicParsing `
-  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.0/operate-cmo-skill-0.10.0.zip" `
+  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.1/operate-cmo-skill-0.10.1.zip" `
   -OutFile $skillZip
 Expand-Archive -LiteralPath $skillZip -DestinationPath $skillRoot -Force
 ```
@@ -274,7 +278,7 @@ Expand-Archive -LiteralPath $skillZip -DestinationPath $skillRoot -Force
 如果机器上已安装 Git，也可从标签固定的源码取得：
 
 ```powershell
-git clone --depth 1 --branch v0.10.0 https://github.com/Nuclear2/cmo-agent-bridge.git
+git clone --depth 1 --branch v0.10.1 https://github.com/Nuclear2/cmo-agent-bridge.git
 cd cmo-agent-bridge
 ```
 
@@ -291,7 +295,7 @@ plugins/cmo-agent-bridge/skills/operate-cmo/
 不想持久安装 CLI 时，可让 `uvx` 从 Release wheel 启动隔离环境：
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.0/cmo_agent_bridge-0.10.0-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.1/cmo_agent_bridge-0.10.1-py3-none-any.whl"
 uvx --python 3.12 --from $wheel cmo-bridge --help
 uvx --python 3.12 --from $wheel cmo-bridge prepare `
   --game-root "D:\Program Files (x86)\Steam\steamapps\common\Command - Modern Operations"
@@ -300,7 +304,7 @@ uvx --python 3.12 --from $wheel cmo-bridge prepare `
 对应的 MCP 命令为：
 
 ```text
-uvx --python 3.12 --from https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.0/cmo_agent_bridge-0.10.0-py3-none-any.whl cmo-bridge serve
+uvx --python 3.12 --from https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.1/cmo_agent_bridge-0.10.1-py3-none-any.whl cmo-bridge serve
 ```
 
 `uvx` 不创建持久 tool 安装，但会使用 `uv` 的下载缓存。它适合试用和固定版本的可移植配置；长期
@@ -422,7 +426,7 @@ claude plugin update cmo-agent-bridge@cmo-tools --scope user
 独立安装 CLI/wheel 的用户查看目标 Release 的 wheel 文件名，然后执行：
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.0/cmo_agent_bridge-0.10.0-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.1/cmo_agent_bridge-0.10.1-py3-none-any.whl"
 uv tool install --force --python 3.12 $wheel
 cmo-bridge prepare `
   --game-root "D:\Program Files (x86)\Steam\steamapps\common\Command - Modern Operations"

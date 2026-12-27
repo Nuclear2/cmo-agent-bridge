@@ -95,7 +95,7 @@ See [workflow examples](mission-workflows.md). Use these tools for the verified 
 | `cmo_plan_apply` | One durable mutation | Same input; creates 1–8 new missions. Can stop partway. Check `result.verified` and per-step results. |
 | `cmo_mission_execution_get` | Live read | Page through actual members. Use `progress`, not raw entries which may include a flight and all its aircraft. |
 | `cmo_situation_delta` | Live read | Reuse the in-memory cursor with the same scope. Establish a fresh baseline after a reload or scope change. |
-| `cmo_watch` | Bounded live observation | OR of sampled changes. Only explicit `pause_on_match` requests a pause. Logs and observations use different cursors. |
+| `cmo_watch` | Bounded live observation | OR of sampled changes. Only explicit `pause_on_match` requests a pause. Pass a separate native `message_cursor` only with `scenario_message`. Inspect `dialog` even if the native log is empty. |
 
 ## Durable queue tools
 
@@ -168,7 +168,8 @@ All tools in this section are `CURRENT`. Their information use still depends on 
 |---|---|---|
 | `cmo_bridge_diagnose` | none | Inspect saved game root and release-runtime readiness without contacting CMO |
 | `cmo_bridge_status` | optional accepted lineage | Read build, runtime identity, bridge health, polling state, and scenario lineage; success establishes the session binding required for queued mutations |
-| `cmo_time_get_state` | none | Host-only read of the uniquely matched CMO window's paused/running state and selected compression; does not require Lua polling or an established session binding |
+| `cmo_time_get_state` | none | Host-only run state, compression and pending `dialog`. A recognized modal can return `blocked` with null rate. No polling or handshake. |
+| `cmo_dialog_acknowledge` | exact current `dialog_id` from `dialog.id` | Host-only UI change during authorized play/testing. Read the notice first. `close` / `read_all_and_close` returns all pages in `dialog.messages` without resuming; `scenario_end` / `ok` leads to the end report. No action when `allowed_action` is null. |
 | `cmo_time_set` | `state=paused|running`; optional `rate_code=0..5` | Idempotently set UI run state and optionally compression, then verify readback; use only the configured unique CMO process and fail closed on ambiguous or unverifiable UI state |
 | `cmo_simulation_pulse` | optional request UUID list; `handshake`; optional accepted lineage; timeout seconds | Only from a verified paused state: require no current Host safety barrier and every current non-terminal durable request UUID; force 1x, stop early if a barrier appears, then attempt to re-pause and restore prior compression while reporting both verification results |
 | `cmo_message_log_status` | none | Host-only inspection of native message logging, the timestamp file bound to the exact `Command.exe` process, and the persisted scenario session; does not contact Lua or change CMO configuration |
@@ -605,6 +606,7 @@ Some current tools are valid in both modes but contain author-only shortcuts:
 | `cmo_contact_posture_set` | Identification/ROE decision only | May be used to prepare or correct observer-side perception |
 | `cmo_scenario_time_compression_set` | Normal simulation control | May be used for test acceleration but never as deterministic single-step |
 | `cmo_time_get_state`, `cmo_time_set`, `cmo_simulation_pulse` | Normal host UI time control under the decision-window policy | May also be used for authoring/test control; a pulse remains a bounded 1x run, not a zero-time or deterministic single step |
+| `cmo_dialog_acknowledge` | Recognized notices only during authorized play; never answer a decision for the player | Same limit in testing; leave unknown, incomplete and choice dialogs open |
 | Relative RPs, task pools/packages, flight plans/TOT, mission AAR | Friendly-side operational use is permitted | May also be used to construct or instrument the scenario |
 | [Scenario-authoring tools](#current-scenario-authoring-tools) | Forbidden; use the dedicated fixed end-hook operation for setup | Permitted only within the authorized scope |
 | Lua-bearing event components and special-action definitions | No authoring except the fixed release-owned [end-capture setup](setup.md#ensure-the-end-capture-event); may execute an existing legitimate player-facing special action | Trusted code authoring only after line-by-line review, inactive creation, exact readback, saved-copy testing, and explicit activation |

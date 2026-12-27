@@ -79,7 +79,10 @@ can reveal scenario tasking or a message associated with the pause; the latter r
 end-event snapshot. Neither makes the rest of a paused or ended Lua read batch callable.
 For an unexpected stop in an established run, check the end-report tool before any release or
 pulse. A matching snapshot establishes that run's end; missing capture does not establish that
-the run is ongoing. Resolve the stop from native messages or the user's dialog observation.
+the run is ongoing. Look for `dialog` on the watch, error details or time state. When a
+notice is present, follow [Handle an unexpected stop](../SKILL.md#handle-an-unexpected-stop)
+before any further clock command. A disabled main window can give `state="blocked"` and
+unknown rate; this is not a normal pause. Only the specific notice may be acknowledged.
 Use registered MCP tools for normal Agent work. A fallback `cmo-bridge invoke` is still a
 synchronous Lua-backed call and follows the same gate: verified pause must return
 `SCENARIO_NOT_ADVANCING` without publishing the operation or waiting for or retrying Lua polling.
@@ -512,8 +515,9 @@ Use the data path appropriate to whether CMO itself has ended:
 1. After natural or event-driven termination, call `cmo_scenario_end_report_get()` without a
    pulse or time release. It reads the independent `ScenEnded` capture for the current established
    session. Build 1868 natural expiry can defer the hook until the player clicks **OK** on the
-   **Scenario End** notice. If that notice is present and no report exists, request acknowledgement
-   and then read again, without releasing time or re-handshaking. Do not poll repeatedly while
+   **Scenario End** notice. If that notice is present and no report exists, use
+   `cmo_dialog_acknowledge` for an authorized `scenario_end` with `allowed_action="ok"`, or ask
+   the player. Read again without releasing time or re-handshaking. Do not poll repeatedly while
    awaiting acknowledgement. If still unavailable, disclose the gap and retain prior readings only as dated, non-final
    evidence; neither paused UI state nor an empty message tail proves termination.
 2. Preserve `finality=scenario_end_event_snapshot`: these are the aggregates when the capture
@@ -547,9 +551,9 @@ keep lifecycle unknown; do not interpret absence as running or as permission to 
 - MCP tools absent: enable the plugin and start a new agent task.
 - `CMO_NOT_RUNNING`: start CMO and load the intended scenario.
 - `BRIDGE_NOT_PREPARED`: use [setup.md](setup.md).
-- `SCENARIO_NOT_ADVANCING`: whether returned by an MCP tool or fallback `cmo-bridge invoke`, the
-  runtime verified pause and intentionally did not publish the synchronous CMO call or wait for or
-  retry Lua polling. Do not repeat it. Read the retained native message-log cursor first when
+- `SCENARIO_NOT_ADVANCING`: a paused preflight prevents publication. MCP
+  `phase="awaiting_read"` instead means a read was already in progress when polling stopped.
+  Neither case retries it. Inspect `details.dialog`; do not resubmit. Read the native log cursor when
   available. If CMO may have ended, check `cmo_scenario_end_report_get` before considering any
   time release. For a scenario still in play, use local queue/time tools while paused or preserve the selected rate, inspect
   non-terminal durable work, open one explicit 1x read window, complete the preselected reads

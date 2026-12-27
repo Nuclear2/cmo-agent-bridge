@@ -93,19 +93,53 @@ function SavedOperation($Side) {
     }
 }
 
-function SavedData($Root, $Side) {
+function SavedUnits($Root, $Side, [ref]$Incomplete) {
+    # The top level is an ordered roster, not necessarily a list of definitions.
+    # CMO sometimes serializes a lead in its group and leaves only its ID here.
+    $roster = [ordered]@{}
+    $definitions = @{}
+    $conflicts = @{}
+    $sideId = Field $Side 'ID'
+    $sideName = Field $Side 'Name'
+    $top = $Root.SelectNodes('ActiveUnits/*')
+    foreach ($node in $top) {
+        $id = Field $node 'ID'
+        if (!$id) { $Incomplete.Value = $true; continue }
+        if (!$roster.Contains($id)) { $roster[$id] = $node.LocalName }
+        elseif ($roster[$id] -ne $node.LocalName) { $conflicts[$id] = $true }
+    }
+    # Do not adopt nested-only objects (cargo, old tracks, etc.) or inherit a
+    # parent's side. Prefer a full top-level definition when both are present.
+    foreach ($node in ($top + $Root.SelectNodes('ActiveUnits/Group/GroupLead/*'))) {
+        $id = Field $node 'ID'
+        if (!$id -or !$roster.Contains($id)) { continue }
+        $owner = Field $node 'Side'
+        if (!$owner) { continue }
+        if ($node.LocalName -ne $roster[$id]) { $conflicts[$id] = $true; continue }
+        $ours = $owner -eq $sideId -or $owner -eq $sideName
+        if ($definitions.ContainsKey($id)) {
+            if ($ours -ne ($null -ne $definitions[$id])) { $conflicts[$id] = $true }
+            continue
+        }
+        $definitions[$id] = if ($ours) { $node } else { $null }
+    }
+    foreach ($id in $roster.Keys) {
+        if (!$definitions.ContainsKey($id) -or $conflicts[$id]) {
+            $Incomplete.Value = $true
+        }
+        elseif ($null -ne $definitions[$id]) { $definitions[$id] }
+    }
+}
+
+function SavedData($Root, $Side, [ref]$Incomplete) {
     $units = New-Object Collections.Generic.List[object]
     $points = New-Object Collections.Generic.List[object]
     $missions = New-Object Collections.Generic.List[object]
     $byId = @{}
-    $sideId = Field $Side 'ID'
-    $sideName = Field $Side 'Name'
     $unitCount = 0
     $missionCount = 0
     $pointCount = 0
-    foreach ($node in $Root.SelectNodes('ActiveUnits/*')) {
-        $owner = Field $node 'Side'
-        if (!$owner -or ($owner -ne $sideId -and $owner -ne $sideName)) { continue }
+    foreach ($node in (SavedUnits $Root $Side $Incomplete)) {
         $unitCount++
         if ($Section -notin 'all','units' -or $unitCount -le $Offset -or $units.Count -ge $Limit) { continue }
         $units.Add([ordered]@{
@@ -276,7 +310,11 @@ try {
             major_victory = [int]$selectedSide.Scoring_MajorVictory
         }
     }
-    if ($SavedSnapshot) { $reply.snapshot = SavedData $root $originalSide }
+    if ($SavedSnapshot) {
+        $incomplete = $false
+        $reply.snapshot = SavedData $root $originalSide ([ref]$incomplete)
+        $reply.units_incomplete = $incomplete
+    }
     Write-JsonResult $reply
 }
 catch {

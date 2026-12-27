@@ -622,7 +622,13 @@ class ScenarioContextReader:
             scoring=scoring,
             description_truncated=description_truncated,
             briefing_truncated=briefing_truncated,
-            warnings=description_warnings + briefing_warnings,
+            warnings=description_warnings
+            + briefing_warnings
+            + (
+                ("Some saved unit references could not be resolved; verify the live roster.",)
+                if saved_page is not None and payload.get("units_incomplete") is True
+                else ()
+            ),
             unavailable_reason=None,
             snapshot=snapshot,
         )

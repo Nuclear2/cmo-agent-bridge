@@ -12,7 +12,7 @@
 
 ![CMO Agent Bridge：在 Windows 上连接 Agent 与 Command: Modern Operations](docs/assets/cmo-agent-bridge-cover.png)
 
-[下载 v0.10.0](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.10.0) ·
+[下载 v0.10.1](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.10.1) ·
 [快速上手](docs/quickstart.md) ·
 [各框架安装](docs/frameworks/README.md) ·
 [CMO Lua API](https://commandlua.github.io/)
@@ -24,7 +24,8 @@
 Bridge 通过本地 MCP 工具和两个独立的 CMO 事件工作：一个轮询命令，一个在想定结束时记录结果。
 
 Agent 也可以直接读取 CMO 已有的 `Logs\YYYY-MM-DD_HH.mm.ss.txt` 消息日志。这个读取不经过 Lua，
-不会改写日志目录，想定暂停时仍然可用，可用于接收剧本消息、事件结果和排查意外暂停。
+不会改写日志目录，想定暂停时仍然可用。遇到游戏弹出的新消息，Agent 还可以在后台读完各页、
+关闭通知，先判断是否要调整部署，再决定何时恢复推演。
 
 进入一个想定后，Agent 会先读取想定介绍和当前玩家方的 briefing，确认战役目标、已知情报、
 ROE、时间限制与胜负标准，再开始态势评估和部署；其他阵营的简报不会被读取。
@@ -33,8 +34,8 @@ ROE、时间限制与胜负标准，再开始态势评估和部署；其他阵�
 单位深读战备、载荷和库存。这样既能看清数百个单位的整体编成，也不会把时间和上下文浪费在无关
 单位的完整字段上。
 
-> **v0.10.0 预览版。** 新功能在 Windows、CMO Build 1900.27 上用想定副本测试。
-> [查看实测结果和已知限制](docs/validation-0.10.0.md)。
+> **v0.10.1 预览版。** 新功能在 Windows、CMO Build 1900.27 上用想定副本测试。
+> [查看实测结果和已知限制](docs/validation-0.10.1.md)。
 
 ## 你可以直接这样说
 
@@ -87,7 +88,7 @@ uv --version
 $installer = Join-Path $env:TEMP "install-codex-desktop.ps1"
 Invoke-WebRequest `
   -UseBasicParsing `
-  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.0/install-codex-desktop.ps1" `
+  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.1/install-codex-desktop.ps1" `
   -OutFile $installer
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
 ```
@@ -139,7 +140,7 @@ OpenCode、Cursor、Qoder 和通用 MCP 客户端的配置见[各框架安装](d
 插件仍固定使用同版本 wheel：
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.0/cmo_agent_bridge-0.10.0-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.1/cmo_agent_bridge-0.10.1-py3-none-any.whl"
 ```
 
 升级已有安装时，先用旧/当前版本确认 `cmo_queue_status` 中 `queued=0`、`active=0`，并让 worker
@@ -193,7 +194,8 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 
 保持 CMO 和目标想定打开，告诉 Agent：
 
-> 先调用 `cmo_time_get_state`。如果想定正在运行，直接调用 `cmo_bridge_status`；如果已经暂停，调用
+> 先调用 `cmo_time_get_state`。如有弹窗，先告诉我内容。没有弹窗时，运行中直接调用
+> `cmo_bridge_status`；如果已经暂停，调用
 > `cmo_simulation_pulse` 并设置 `handshake=true`。告诉我当前 CMO build、runtime tag 和想定 lineage。
 
 返回成功结果，说明 CMO 侧已经接通。暂停时的 handshake pulse 会短暂推进想定并尝试复停；只有
@@ -288,7 +290,7 @@ CMO 暂停时也有效。无前缀信息沿用现有 JSON 条目结构，在 `te
 工具，保留回执并等待 `completed`；它不能释放已暂停的想定。暂停、恢复及明确需要立即核验的 UI
 操作使用以下主机侧工具：
 
-- `cmo_time_get_state` 读取暂停/运行状态和当前倍率；
+- `cmo_time_get_state` 读取暂停/运行状态、当前倍率和待处理的游戏通知；
 - `cmo_time_set` 幂等地暂停、恢复或选择倍率；`rate_code` 从 `0` 到 `5` 分别表示 1x、2x、5x、
   15x，以及两档粗粒度火焰模式。最高档按五秒粗粒度推进，实际速度取决于机器性能，不是固定倍率；
 - `cmo_simulation_pulse` 只用于已经暂停的想定。它以 1x 短暂放行，等待已列出的全部非终态
@@ -302,7 +304,18 @@ CMO 暂停时也有效。无前缀信息沿用现有 JSON 条目结构，在 `te
 
 CMO 不需要预先切到前台。时间控制使用语义 Windows UI Automation，不注入全局键盘、鼠标或
 屏幕坐标。CMO/WPF 在按钮调用时仍可能短暂切到前台；bridge 会尽力恢复调用前的前台窗口，
-但不承诺全程无感。多实例、无法访问的 UI 或阻塞主窗口的 modal 对话框都会使工具拒绝操作。
+但不承诺全程无感。多实例、无法访问的 UI 或阻塞主窗口的模态对话框都会使时钟控制停止。
+
+### 突然停表时，先看弹窗
+
+`cmo_watch` 和 `cmo_time_get_state` 可以直接返回 `dialog`。如果在等待读取结果时才停表，
+插件会提前返回 `SCENARIO_NOT_ADVANCING`，并把识别到的通知放在 `details.dialog`。
+不必等到 Lua 超时，也不用为了看一条消息先让时间继续走。
+
+在你委托 Agent 推演时，它会先读正文，再用 `cmo_dialog_acknowledge(dialog_id=dialog.id)`
+确认这条通知。多页消息会按顺序返回在 `dialog.messages` 中。**关闭消息不会恢复时间**。
+这个操作不需要 Computer Use，不发送全局按键，也不会点击「Close + Resume」。
+目前在英文界面验证了新消息窗口和终局提示。需要玩家选择、内容读不全或无法识别的窗口留给玩家处理。
 
 正常推演默认保持当前倍率，普通命令直接入队或执行，不必暂停，也不必例行降到 1x。只有想定开局
 制定全局计划、阶段目标完成后的重新部署或其他复杂规划，才应由 Agent 评估后暂停；有一定时效风险
@@ -320,7 +333,7 @@ CMO 不需要预先切到前台。时间控制使用语义 Windows UI Automation
 替代结束证明。若没有匹配记录，工具明确返回 unavailable，不把开局文件或预结束缓存充作最终报告。
 
 Build 1900.27 上，自然到时和事件结束都要先点 **Scenario End → OK**，记录才会出现。
-如果提示还开着，先确认提示，再读取一次报告；插件不会自动关闭弹窗，也不需要重新握手或恢复时间。
+Agent 可用上面的确认工具处理识别到的终局提示，再读一次报告，无需重新握手或恢复时间。
 有额外终局计分时，请同时检查 **Player Evaluation → Scoring Log**。
 
 ## 推演、想定制作与测试
@@ -359,6 +372,7 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 - [快速上手](docs/quickstart.md)
 - [安装、升级与卸载](docs/installation.md)
 - [各 Agent 框架配置](docs/frameworks/README.md)
+- [0.10.1 实机验证](docs/validation-0.10.1.md)
 - [0.10.0 实机验证](docs/validation-0.10.0.md)
 - [0.9.0 实机验证](docs/validation-0.9.0.md)
 - [变更记录](CHANGELOG.md)
@@ -368,8 +382,8 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 
 ## 项目状态
 
-- 当前版本：[`v0.10.0 Preview`](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.10.0)
-- 已验证环境：Windows；0.10.0 新功能在 CMO Build 1900.27 测试，历史版本也测试过 Build 1868
+- 当前版本：[`v0.10.1 Preview`](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.10.1)
+- 已验证环境：Windows；0.10.1 新功能在 CMO Build 1900.27 测试，历史版本也测试过 Build 1868
 - Python：3.12，由 `uv` 隔离管理
 - 许可证：[MIT](LICENSE)
 

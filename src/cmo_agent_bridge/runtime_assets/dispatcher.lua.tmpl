@@ -900,23 +900,26 @@ local function collect_identifiers(value)
     return result
 end
 
-local function collect_reference_point_guids(side, value)
-    local guid_by_name = {}
-    local guid_by_lower_name = {}
-    local known_guids = {}
-    for _, reference_point in ipairs(
-        collect(safe_get(side, { "rps", "RPs", "referencepoints", "ReferencePoints" }))
-    ) do
-        local guid = object_guid(reference_point)
-        local name = object_name(reference_point)
-        if guid ~= "" then
-            known_guids[guid] = true
-            if name ~= "" then
-                guid_by_name[name] = guid
-                guid_by_lower_name[string.lower(name)] = guid
+local function collect_reference_point_guids(side, value, index)
+    index = index or {}
+    if not index.by_id then
+        index.by_id, index.by_name, index.by_lower_name = {}, {}, {}
+        for _, reference_point in ipairs(
+            collect(safe_get(side, { "rps", "RPs", "referencepoints", "ReferencePoints" }))
+        ) do
+            local guid = object_guid(reference_point)
+            local name = object_name(reference_point)
+            if guid ~= "" then
+                index.by_id[guid] = reference_point
+                if name ~= "" then
+                    index.by_name[name] = guid
+                    index.by_lower_name[string.lower(name)] = guid
+                end
             end
         end
     end
+    local guid_by_name, guid_by_lower_name = index.by_name, index.by_lower_name
+    local known_guids = index.by_id
 
     local result = Json.array()
     for _, item in ipairs(collect_ordered(value)) do
@@ -4893,16 +4896,92 @@ local function mission_air_refueling_settings(mission, details)
     }
 end
 
+-- Keep the lightweight execution view and the complete mission readback on
+-- exactly the same flight-size, grouping and zone semantics.
+do
+local mission_detail_keys = {
+    patrol={"patrolmission", "PatrolMission"}, strike={"strikemission", "StrikeMission"},
+    support={"supportmission", "SupportMission"}, ferry={"ferrymission", "FerryMission"},
+    mining={"minemission", "MineMission"}, mine_clearing={"mineclearmission", "MineClearMission"},
+    cargo={"cargomission", "CargoMission"},
+}
+
+function BRIDGE.mission_monitor_fields(mission, side, mission_class, point_index)
+    local keys = mission_detail_keys[mission_class]
+    local details = keys and safe_get(mission, keys)
+    local option_details = details
+    local reference_point_guids = Json.null
+    if details ~= nil and mission_class ~= "strike" and mission_class ~= "ferry" then
+        local zone = safe_get(details, mission_class == "patrol"
+            and { "PatrolZone", "patrolzone" } or { "Zone", "zone" })
+        if zone ~= nil then
+            reference_point_guids = collect_reference_point_guids(side, zone, point_index)
+        end
+    end
+    local flight_size = Json.null
+    local use_flight_size = Json.null
+    local minimum_aircraft_required = Json.null
+    local on_station = Json.null
+    if details ~= nil then
+        if mission_class == "strike" then
+            local nested = safe_get(details, { "Strike", "strike" })
+            if nested ~= nil and nested ~= Json.null then
+                option_details = nested
+            end
+        end
+        local flight_field = mission_class == "strike" and "StrikeFlightSize" or "FlightSize"
+        flight_size = mission_core_size_value(mission, "FlightSize")
+        if flight_size == Json.null then
+            flight_size = nullable_flight_size(
+                mission_option_value(details, option_details, { flight_field })
+            )
+        end
+        local use_flight_field = mission_class == "strike"
+            and "StrikeUseFlightSize"
+            or "UseFlightSize"
+        use_flight_size = nullable_boolean(
+            mission_option_value(
+                details,
+                option_details,
+                { use_flight_field, string.lower(use_flight_field) }
+            )
+        )
+        local minimum_field = mission_class == "strike"
+            and "StrikeMinAircraftReq"
+            or "MinAircraftReq"
+        minimum_aircraft_required = nullable_flight_quantity(
+            mission_option_value(
+                details,
+                option_details,
+                { minimum_field, string.lower(minimum_field) }
+            )
+        )
+        if mission_class == "patrol" or mission_class == "support" then
+            on_station = nullable_integer(
+                mission_option_value(
+                    details,
+                    option_details,
+                    { "OnStation", "onstation" }
+                )
+            )
+        end
+    end
+    return {
+        flight_size = flight_size, use_flight_size = use_flight_size,
+        minimum_aircraft_required = minimum_aircraft_required, on_station = on_station,
+        reference_point_guids = reference_point_guids,
+    }, details, option_details
+end
+end
+
 local function mission_full_result(mission, side)
     local mission_class, mission_class_string = mission_class_values(mission)
     local category, parent_task_pool_guid, package_guids = mission_category_values(mission)
-    local details = nil
+    local focus, details, option_details = BRIDGE.mission_monitor_fields(mission, side, mission_class)
     local patrol_type = Json.null
     local strike_type = Json.null
-    local reference_point_guids = Json.null
     local prosecution_zone_reference_point_guids = Json.null
     if mission_class == "patrol" then
-        details = safe_get(mission, { "patrolmission", "PatrolMission" })
         patrol_type = normalized_subtype(
             details,
             mission,
@@ -4925,10 +5004,6 @@ local function mission_full_result(mission, side)
                 seacontrol = "sea",
             }
         )
-        local zone = safe_get(details, { "PatrolZone", "patrolzone" })
-        if zone ~= nil then
-            reference_point_guids = collect_reference_point_guids(side, zone)
-        end
         local prosecution_zone = safe_get(
             details,
             { "ProsecutionZone", "prosecutionzone" }
@@ -4940,7 +5015,6 @@ local function mission_full_result(mission, side)
             )
         end
     elseif mission_class == "strike" then
-        details = safe_get(mission, { "strikemission", "StrikeMission" })
         strike_type = normalized_subtype(
             details,
             mission,
@@ -4960,38 +5034,7 @@ local function mission_full_result(mission, side)
                 substrike = "sub",
             }
         )
-    elseif mission_class == "support" then
-        details = safe_get(mission, { "supportmission", "SupportMission" })
-        local zone = safe_get(details, { "Zone", "zone" })
-        if zone ~= nil then
-            reference_point_guids = collect_reference_point_guids(side, zone)
-        end
-    elseif mission_class == "ferry" then
-        details = safe_get(mission, { "ferrymission", "FerryMission" })
-    elseif mission_class == "mining" then
-        details = safe_get(mission, { "minemission", "MineMission" })
-        local zone = safe_get(details, { "Zone", "zone" })
-        if zone ~= nil then
-            reference_point_guids = collect_reference_point_guids(side, zone)
-        end
-    elseif mission_class == "mine_clearing" then
-        details = safe_get(mission, { "mineclearmission", "MineClearMission" })
-        local zone = safe_get(details, { "Zone", "zone" })
-        if zone ~= nil then
-            reference_point_guids = collect_reference_point_guids(side, zone)
-        end
-    elseif mission_class == "cargo" then
-        details = safe_get(mission, { "cargomission", "CargoMission" })
-        local zone = safe_get(details, { "Zone", "zone" })
-        if zone ~= nil then
-            reference_point_guids = collect_reference_point_guids(side, zone)
-        end
     end
-
-    local flight_size = Json.null
-    local use_flight_size = Json.null
-    local minimum_aircraft_required = Json.null
-    local on_station = Json.null
     local one_time_only = Json.null
     local preplanned_only = Json.null
     local one_third_rule = Json.null
@@ -5035,49 +5078,6 @@ local function mission_full_result(mission, side)
     local move_all_cargo = Json.null
     local allow_ground_self_delivery = Json.null
     if details ~= nil then
-        local option_details = details
-        if mission_class == "strike" then
-            local nested = safe_get(details, { "Strike", "strike" })
-            if nested ~= nil and nested ~= Json.null then
-                option_details = nested
-            end
-        end
-        local flight_field = mission_class == "strike" and "StrikeFlightSize" or "FlightSize"
-        flight_size = mission_core_size_value(mission, "FlightSize")
-        if flight_size == Json.null then
-            flight_size = nullable_flight_size(
-                mission_option_value(details, option_details, { flight_field })
-            )
-        end
-        local use_flight_field = mission_class == "strike"
-            and "StrikeUseFlightSize"
-            or "UseFlightSize"
-        use_flight_size = nullable_boolean(
-            mission_option_value(
-                details,
-                option_details,
-                { use_flight_field, string.lower(use_flight_field) }
-            )
-        )
-        local minimum_field = mission_class == "strike"
-            and "StrikeMinAircraftReq"
-            or "MinAircraftReq"
-        minimum_aircraft_required = nullable_flight_quantity(
-            mission_option_value(
-                details,
-                option_details,
-                { minimum_field, string.lower(minimum_field) }
-            )
-        )
-        if mission_class == "patrol" or mission_class == "support" then
-            on_station = nullable_integer(
-                mission_option_value(
-                    details,
-                    option_details,
-                    { "OnStation", "onstation" }
-                )
-            )
-        end
         if mission_class == "support" then
             one_time_only = nullable_boolean(
                 mission_option_value(
@@ -5413,13 +5413,13 @@ local function mission_full_result(mission, side)
         target_guids = collect_identifiers(safe_get(mission, { "targetlist", "TargetList" })),
         patrol_type = patrol_type,
         strike_type = strike_type,
-        reference_point_guids = reference_point_guids,
+        reference_point_guids = focus.reference_point_guids,
         prosecution_zone_reference_point_guids = prosecution_zone_reference_point_guids,
         destination_guid = destination_guid,
-        flight_size = flight_size,
-        use_flight_size = use_flight_size,
-        minimum_aircraft_required = minimum_aircraft_required,
-        on_station = on_station,
+        flight_size = focus.flight_size,
+        use_flight_size = focus.use_flight_size,
+        minimum_aircraft_required = focus.minimum_aircraft_required,
+        on_station = focus.on_station,
         one_time_only = one_time_only,
         preplanned_only = preplanned_only,
         one_third_rule = one_third_rule,

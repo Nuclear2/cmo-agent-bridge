@@ -20,6 +20,7 @@ from cmo_agent_bridge.mission_control import (
 from cmo_agent_bridge.operations.observations import ObservationArgs, ObservationResult
 from cmo_agent_bridge.operations.observations import WorkflowId as Id
 from cmo_agent_bridge.operations.planning import Contract
+from cmo_agent_bridge.ui_time import UiDialog
 
 if TYPE_CHECKING:
     from cmo_agent_bridge.mcp_server import McpApplicationPort
@@ -68,6 +69,7 @@ StopReason: TypeAlias = Literal[
 
 class WatchResult(Contract):
     reason: StopReason
+    dialog: UiDialog | None = None
     elapsed_seconds: float
     simulation_seconds: float | None
     samples: int
@@ -245,6 +247,7 @@ async def watch(
             await asyncio.sleep(poll_interval_seconds)
 
     reason: StopReason
+    dialog: UiDialog | None = None
     try:
         async with asyncio.timeout(timeout_seconds):
             reason = await poll()
@@ -253,6 +256,8 @@ async def watch(
     except BridgeError as error:
         warnings.append(f"{error.code.value}: {error.message}")
         if error.code == ErrorCode.SCENARIO_NOT_ADVANCING:
+            if error.details.get("dialog"):
+                dialog = UiDialog.model_validate(error.details["dialog"])
             reason = "modal" if error.details.get("observed_state") == "unknown_modal" else "paused"
         elif error.code in (ErrorCode.SCENARIO_CHANGED, ErrorCode.ACTIVATION_MISMATCH):
             reason = "session_changed"
@@ -262,9 +267,12 @@ async def watch(
     if attempted:
         try:
             pause = await application.time_set(state="paused")
-            pause_verified = pause.after.state.value == "paused"
+            pause_verified = pause.after.state == "paused"
+            dialog = pause.after.dialog
         except BridgeError as error:
             pause_verified = False
+            if error.details.get("dialog"):
+                dialog = UiDialog.model_validate(error.details["dialog"])
             warnings.append(f"Pause not verified: {error.message}")
     delta = None
     if previous and samples and reason != "session_changed":
@@ -279,6 +287,7 @@ async def watch(
         warnings.append("Only the first 100 matched changes are shown")
     return WatchResult(
         reason=reason,
+        dialog=dialog,
         elapsed_seconds=round(monotonic() - start, 3),
         simulation_seconds=simulation_seconds,
         samples=samples,

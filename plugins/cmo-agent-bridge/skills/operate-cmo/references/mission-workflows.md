@@ -75,6 +75,9 @@ Use `cmo_mission_execution_get(mission_guid=...)` during a running window. Compa
    contacts and the mission list. Use `mission_guids` (up to 8) for detailed progress and
    members, or `unit_guids` (up to 32) for particular units. A focused mission list cannot
    detect additions outside the selection. Use an unfiltered list for additions/removals.
+   Use mission focus at launch, after reassignments and to assess coverage. For frequent
+   checks on a few specific units, select their IDs directly. A unit-only watch will not
+   discover newly assigned members. Change focus by starting a new baseline.
 2. After the action, pass only `cursor` to `cmo_situation_delta` for one comparison,
    **or** use it with `cmo_watch` while CMO runs. A watch without a cursor establishes a
    fresh baseline. For messages, carry a separate `cmo_message_log_read.next_cursor` from
@@ -95,11 +98,14 @@ Example `cmo_watch` input after a mission-focused baseline:
 - Conditions are OR. Use exact event types in the tool schema. Specify a consistent mission
   focus for coverage; select own members for unit events. `guid` narrows object events.
   `contains` matches a case-insensitive literal in player/unscoped log text, not a regex.
-  Without a native cursor, logging starts at the first log read, not at the situation baseline.
-- Read `reason`, `matched`, `messages`, `delta` and warnings. A message can cause a pause:
+  Omit `message_cursor` unless conditions include `scenario_message`. Without a native
+  cursor, logging starts at the first log read, not at the situation baseline.
+- Read `reason`, `matched`, `messages`, `dialog`, `delta` and warnings. A message can cause a pause:
   inspect returned messages even for `paused` or `modal`. Check the end report before any
   resume. `end_report_available` without a baseline is only the last bound report. A blocked
   Scenario End dialog may require an acknowledgment before a report exists.
+  Follow [the dialog procedure](../SKILL.md#handle-an-unexpected-stop) even if the log is empty.
+  Popup pages are in the acknowledgment's `dialog.messages`, not the watch's native `messages`.
 - Only use `pause_on_match` for an important decision; verify `pause_verified`. The watch
   never resumes, changes rate, or runs after return. Each comparison takes time. A short
   event can go unseen. Neither timeout nor simulation limit proves nothing happened.

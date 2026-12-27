@@ -987,6 +987,7 @@ def _run_lua(
             "delete_reference_point": [],
             "add_mission": [],
             "get_mission": [],
+            "get_missions": [],
             "set_mission": [],
             "delete_mission": [],
             "assign_target": [],
@@ -1081,6 +1082,7 @@ def _run_lua(
         return None
 
     def get_missions(side: object) -> Any | None:
+        capture_call("get_missions", str(side))
         return fixture.missions if is_blue_side(side) else None
 
     def get_mission(side: object, selector: object) -> Any | None:
@@ -2926,6 +2928,41 @@ def test_observation_limits_deep_reads_to_selected_player_units() -> None:
     assert result["units"][0]["operating"] is True
     assert result["missing_unit_guids"] == ["UNIT-RED-1"] and result["unavailable"] == ["units"]
     assert result["time_seconds"] == 1768478400
+
+
+def test_multi_mission_observation_reuses_one_list_without_changing_the_rows() -> None:
+    ids = ["MISSION-BLUE-0", "MISSION-BLUE-1", "MISSION-BLUE-2"]
+    run = _run_lua("observation.get", {"mission_guids": ids})
+    result = cast(dict[str, Any], run.result)
+    assert len(run.api_calls["get_missions"]) == 1 and not run.api_calls["get_mission"]
+    assert [row["guid"] for row in result["missions"]] == ids
+    for row in result["missions"]:
+        single = _run_lua("observation.get", {"mission_guids": [row["guid"]]})
+        assert not single.api_calls["get_missions"] and len(single.api_calls["get_mission"]) == 1
+        assert row == cast(dict[str, Any], single.result)["missions"][0]
+    assert result["missions"][0]["flight_size"] == 4
+    assert result["missions"][1]["minimum_aircraft_required"] == 2
+    assert result["missions"][1]["on_station"] == 1
+    assert len(run.api_calls["get_unit"]) == 1
+
+
+def test_multi_mission_observation_falls_back_only_for_thin_or_missing_wrappers() -> None:
+    run = _run_lua(
+        "observation.get",
+        {"mission_guids": ["MISSION-BLUE-1", "MISSION-BLUE-0", "MISSING"]},
+        fixture_script="""
+        local list = ScenEdit_GetMissions
+        ScenEdit_GetMissions = function(side)
+            local all = list(side)
+            return {{guid=all[1].guid}, all[2]}
+        end
+        """,
+    )
+    result = cast(dict[str, Any], run.result)
+    assert [row["guid"] for row in result["missions"]] == ["MISSION-BLUE-1", "MISSION-BLUE-0"]
+    assert result["missions"][0]["assigned_unit_guids"] == ["UNIT-BLUE-1"]
+    assert result["missing_mission_guids"] == ["MISSING"] and "missions" in result["unavailable"]
+    assert len(run.api_calls["get_mission"]) == 2
 
 
 def test_observation_baseline_does_not_scan_unit_wrappers() -> None:

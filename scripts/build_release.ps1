@@ -177,6 +177,9 @@ try {
         if ($uiHelperEntries.Count -ne 1) {
             throw "Release wheel must contain exactly one packaged UI time helper."
         }
+        if ($wheelArchive.Entries.FullName -notcontains 'cmo_agent_bridge/host_assets/CmoDialog.cs') {
+            throw "Release wheel must contain the CMO dialog reader."
+        }
         $dispatcherEntries = @(
             $wheelArchive.Entries |
                 Where-Object FullName -eq 'cmo_agent_bridge/runtime_assets/dispatcher.lua.tmpl'

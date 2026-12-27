@@ -320,7 +320,7 @@ class _Host:
         assert state == "paused"
         if self.pause_error:
             raise BridgeError(ErrorCode.STATE_CONFLICT, "focus moved")
-        return SimpleNamespace(after=SimpleNamespace(state=SimpleNamespace(value=state)))
+        return SimpleNamespace(after=SimpleNamespace(state=state, dialog=None))
 
     async def message_log_read(self, **kwargs: Any) -> SimpleNamespace:
         self.log_calls.append(kwargs)
@@ -532,8 +532,20 @@ async def test_watch_reads_forward_through_filtered_native_pages_without_extra_l
 
 
 async def test_watch_keeps_native_evidence_on_modal_without_attempting_pause() -> None:
+    dialog = {
+        "id": "4" * 64,
+        "type": "scenario_end",
+        "title": "Scenario End",
+        "text": "The scenario has concluded.",
+        "message_count": 1,
+        "allowed_action": "ok",
+    }
     host = _Host(
-        BridgeError(ErrorCode.SCENARIO_NOT_ADVANCING, "modal", {"observed_state": "unknown_modal"})
+        BridgeError(
+            ErrorCode.SCENARIO_NOT_ADVANCING,
+            "modal",
+            {"observed_state": "unknown_modal", "dialog": dialog},
+        )
     )
     host.pages = [_page("The game paused", "p2")]
     w = await _watch(
@@ -544,6 +556,7 @@ async def test_watch_keeps_native_evidence_on_modal_without_attempting_pause() -
         pause=True,
     )
     assert w.reason == "modal" and not w.pause_attempted and w.messages[0].text == "The game paused"
+    assert w.dialog and w.dialog.id == "4" * 64 and w.dialog.allowed_action == "ok"
 
 
 def test_guid_filter_can_narrow_the_condition_without_changing_checkpoint_scope() -> None:

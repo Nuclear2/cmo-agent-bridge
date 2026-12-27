@@ -467,6 +467,57 @@ async def test_process_timeout_retains_diagnostics_written_before_deadline(tmp_p
     assert b"phase before blocking" in caught.value.stderr
 
 
+async def test_verified_pause_on_notice_does_not_invoke_pause_again(tmp_path: Path) -> None:
+    process = _process(tmp_path)
+    result = UiTimeProcessResult(
+        returncode=1,
+        stdout=json.dumps(
+            {
+                "ok": False,
+                "code": "ACTION_NOT_OBSERVED",
+                "message": "CMO paused again",
+                "details": {"safety_pause_verified": True, "dialog": {"title": "Unit Lost"}},
+            }
+        ).encode(),
+        stderr=b"",
+    )
+    runner = _Runner(result)
+    controller = _controller(process, runner, _Inspector((process,), (process,)))
+    with pytest.raises(BridgeError) as caught:
+        await controller.resume()
+    assert caught.value.details["safety_pause_verified"]
+    assert caught.value.details["dialog"] == {"title": "Unit Lost"}
+    assert len(runner.calls) == 1
+
+
+async def test_ui_acknowledgement_requires_this_exact_dialog(tmp_path: Path) -> None:
+    process = _process(tmp_path)
+    identifier = "1" * 64
+    notice = {
+        "id": identifier,
+        "type": "message",
+        "title": "2 new messages of type: Unit Lost",
+        "text": "First",
+        "message_count": 2,
+        "allowed_action": "read_all_and_close",
+    }
+    payload = json.loads(_success(process).stdout)
+    payload["dialog"] = notice
+    reader = _Runner(UiTimeProcessResult(0, json.dumps(payload).encode(), b""))
+    state = await _controller(process, reader, _Inspector((process,), (process,))).get_state()
+    assert state.dialog and state.dialog.id == identifier and state.dialog.messages is None
+    closed = {"ok": True, "closed": True, "dialog": {**notice, "messages": ["First", "Second"]}}
+    runner = _Runner(UiTimeProcessResult(0, json.dumps(closed).encode(), b""))
+    controller = _controller(process, runner, _Inspector(*[(process,)] * 4))
+    reply = await controller.acknowledge_dialog(identifier)
+    assert reply.closed and reply.dialog.messages == ["First", "Second"]
+    cmd = runner.calls[0][0]
+    assert cmd[cmd.index("-Action") + 1] == "acknowledge-dialog"
+    assert cmd[cmd.index("-DialogId") + 1] == identifier
+    with pytest.raises(BridgeError, match="different dialog"):
+        await controller.acknowledge_dialog("2" * 64)
+
+
 async def test_failed_1x_release_and_failed_safety_pause_report_unknown_run_state(
     tmp_path: Path,
 ) -> None:
@@ -570,6 +621,9 @@ def test_packaged_helper_uses_semantic_controls_without_input_injection() -> Non
         "TrySetForegroundWindowFromProcess",
     ):
         assert required in script
+    dialogs = (
+        Path(__file__).parents[2] / "src/cmo_agent_bridge/host_assets/CmoDialog.cs"
+    ).read_text(encoding="utf-8")
     for forbidden in (
         "SendInput",
         "SendKeys",
@@ -578,7 +632,9 @@ def test_packaged_helper_uses_semantic_controls_without_input_injection() -> Non
         "Cursor.Position",
         "SetFocus()",
     ):
-        assert forbidden not in script
+        assert forbidden not in script and forbidden not in dialogs
+    for forbidden in ("SetForegroundWindow", "SetActiveWindow", ".SetFocus(", ".Invoke("):
+        assert forbidden not in dialogs
 
 
 def test_packaged_helper_restores_only_from_cmo_with_detached_input_fallback() -> None:
@@ -632,7 +688,7 @@ def test_helper_read_and_rate_search_avoid_redundant_or_desktop_subtree_scans() 
 
 @pytest.mark.skipif(os.name != "nt", reason="validates installed Windows UI Automation API")
 def test_helper_comparison_calls_resolve_to_real_uia_methods() -> None:
-    """Parse the actual helper and reflect its calls; never instantiate UI or access CMO."""
+    """Compile the actual reader and reflect UIA calls; never instantiate UI or access CMO."""
 
     powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
     if powershell is None:
@@ -646,6 +702,17 @@ def test_helper_comparison_calls_resolve_to_real_uia_methods() -> None:
         $ast = [System.Management.Automation.Language.Parser]::ParseFile(
             $env:CMO_UI_HELPER_TEST_PATH, [ref]$tokens, [ref]$parseErrors)
         if ($parseErrors.Count) { throw 'Helper contains PowerShell syntax errors' }
+        # Compile through the shipped loader, including its assembly list, without running
+        # the helper entry point or enumerating any desktop windows.
+        Add-Type -AssemblyName UIAutomationTypes
+        $loader = $ast.Find({ param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq 'Import-DialogReader'
+        }, $true)
+        & $loader.Body.GetScriptBlock()
+        if (![CmoDialog].GetMethod('Inspect') -or ![CmoDialog].GetMethod('Acknowledge')) {
+            throw 'CMO dialog methods are missing'
+        }
         $calls = @($ast.FindAll({ param($node)
             $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
             $node.Static -and $node.Member.Value -eq 'Compare'

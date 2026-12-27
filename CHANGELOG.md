@@ -2,6 +2,17 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## [0.10.1] - 2026-12-27 (Preview)
+
+- 新增 `cmo_dialog_acknowledge`。在 `cmo_watch`、`cmo_time_get_state` 或暂停错误中查看
+  游戏提示，按当前 ID 确认新消息或终局通知。多页消息按顺序返回，关闭时不恢复时间。
+- 普通只读 MCP 请求在等候期间也会检查意外暂停。已发出的写命令不受影响。
+- 任务监控按需读取字段，同一次采样共享任务和参考点清单；在 `cmo_watch` 的输入说明中
+  标明 `message_cursor` 需配合 `scenario_message` 条件使用。
+- 修复离线读取漏掉编队长机的问题。先解析单位引用，再按阵营筛选、去重及分页。
+
+[Sea of Fire 实测与适用范围](docs/validation-0.10.1.md)
+
 ## [0.10.0] - 2026-12-27 (Preview)
 
 新增 5 个 MCP 工具，把任务批量创建、执行检查和有时限的观察放在同一版。
@@ -626,6 +637,7 @@ CMO Build 1868 下 Mission Size、响应导出锚点和 WeaponAllocation 返回�
 - 自动多任务分配队列、生成后航路点编辑、operation planner 全字段和完整 zone object 编辑尚未覆盖。
 - 已验证 CMO Build 1868；其他 build 需要重新进行兼容性验证。
 
+[0.10.1]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.10.1
 [0.10.0]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.10.0
 [0.9.0]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.9.0
 [0.8.0]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.8.0

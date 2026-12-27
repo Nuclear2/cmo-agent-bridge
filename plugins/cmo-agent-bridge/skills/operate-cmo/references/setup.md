@@ -4,7 +4,7 @@ Use this reference when the plugin or Skill is installed but the MCP tools are a
 `cmo_bridge_diagnose` reports incomplete setup, `cmo_bridge_status` times out, or either bridge event
 must be mounted or repaired.
 
-`v0.10.0` is a Preview GitHub pre-release. Start with a saved scenario copy and do not assume
+`v0.10.1` is a Preview GitHub pre-release. Start with a saved scenario copy and do not assume
 compatibility with an unverified CMO build.
 
 ## Identify the failed layer
@@ -88,7 +88,8 @@ then set `replace_saved_game_root` to `true`. A successful prepare hot-activates
 in the same MCP session; no restart or manual `serve` process is needed.
 
 After prepare, apply the ended-run/report-only exception above first. For a run still in play,
-call `cmo_time_get_state`. If CMO is running, call `cmo_bridge_status` without
+call `cmo_time_get_state`. Resolve any [pending notice](../SKILL.md#handle-an-unexpected-stop)
+first. If CMO is running, call `cmo_bridge_status` without
 changing compression. If a pulse is authorized, use `cmo_simulation_pulse(handshake=true)`
 at a pause and verify `final_pause_verified` and `prior_rate_restored`. Either successful
 handshake establishes the binding needed to enqueue ordinary writes, even during a pause.
@@ -111,7 +112,7 @@ permissions block the command.
 Get-Command uv, uvx
 uv --version
 
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.0/cmo_agent_bridge-0.10.0-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.1/cmo_agent_bridge-0.10.1-py3-none-any.whl"
 uvx --python 3.12 --from $wheel cmo-bridge version
 ```
 
@@ -200,9 +201,10 @@ mounted Regular Time event to complete a handshake or execute queued Lua work. R
 and CMO in the same interactive Windows session with one unambiguous CMO main window. CMO need not
 start in the foreground: the helper uses semantic UI Automation rather than global keyboard, mouse,
 or coordinate input. CMO/WPF may nevertheless surface the window briefly during a button invoke;
-restoring the prior foreground window is best-effort. An enabled modal that disables the main
-window, an inaccessible UI, or ambiguous CMO instances makes the tool fail closed. Ask the user to
-clear that condition rather than guessing or toggling blindly.
+restoring the prior foreground window is best-effort. A modal that disables the main
+window blocks clock controls. A recognized notice can still be read and acknowledged with
+`cmo_dialog_acknowledge` without the Lua event, keyboard shortcuts or a foreground switch.
+For unknown dialogs, an inaccessible UI or ambiguous instances, ask the player.
 
 ## Ensure the end-capture event
 
@@ -248,9 +250,10 @@ runtime tag, and scenario lineage and establishes the mutation queue's session b
 Test natural expiry and an authored end action separately on a disposable copy. After termination
 call `cmo_scenario_end_report_get()` without resuming time. Match the report to the prior run.
 On Build 1868 (natural expiry) and 1900.27 (natural expiry and explicit EndScenario), the
-capture was unavailable until **OK** on the **Scenario End** notice. If seen, acknowledge
-when authorized or ask the user, then read once more. Do not resume or re-handshake; the
-bridge does not dismiss dialogs.
+capture was unavailable until **OK** on the **Scenario End** notice. If authorized and
+`dialog.type="scenario_end"` with `allowed_action="ok"`, use
+`cmo_dialog_acknowledge(dialog_id=dialog.id)`; otherwise ask the user. Read once more.
+Do not resume or re-handshake.
 The result explicitly reports `binding_basis=last_successful_handshake` and
 `live_scenario_identity_verified=false`: it is not a live loaded-scenario detector. Do not perform
 a new post-end handshake to read the old report. A deliberate reload/change requires the normal

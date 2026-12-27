@@ -199,9 +199,8 @@ function BRIDGE.apply_plan(args, ctx)
 end
 
 -- Observe only the player side, and deep-read only selected units or mission members.
-local function area_of(side, guids)
+local function area_of(rps, guids)
     if not has(guids) or #guids < 3 then return Json.null end
-    local rps = by_guid(safe_get(side,{"rps","RPs","referencepoints","ReferencePoints"}))
     local coordinates = Json.array()
     for _, guid in ipairs(guids) do
         local point = rps[guid]
@@ -213,8 +212,8 @@ local function area_of(side, guids)
     return coordinates
 end
 
-local function mission_summary(mission, side, detailed)
-    local assigned = safe_get(mission, {"unitlist","UnitList"})
+local function mission_summary(mission, side, point_index, assigned)
+    assigned = assigned or safe_get(mission, {"unitlist","UnitList"})
     local ids = has(assigned) and collect_identifiers(assigned) or nil
     local row = Json.object({
         guid=object_guid(mission), name=object_name(mission),
@@ -222,10 +221,9 @@ local function mission_summary(mission, side, detailed)
         active=nullable_boolean(safe_get(mission,{"isactive","isActive","IsActive"})),
         assignment_entries=ids and #ids or Json.null,
     })
-    if detailed then
-        local m = mission_full_result(mission, side)
-        -- UnitList is a set. CMO can enumerate it differently between otherwise equal polls.
-        if ids then table.sort(ids) end
+    if point_index then
+        local m = BRIDGE.mission_monitor_fields(mission,side,row.mission_class,point_index)
+        -- collect_identifiers already sorts the set across successive polls.
         row.assigned_unit_guids = ids or Json.null
         row.flight_size, row.use_flight_size = m.flight_size, m.use_flight_size
         row.minimum_aircraft_required, row.on_station = m.minimum_aircraft_required, m.on_station
@@ -234,7 +232,7 @@ local function mission_summary(mission, side, detailed)
         row.takeoff_time = nullable_text(safe_get(mission,{"TakeOffTime","takeOffTime","takeofftime","TakeoffTime"}))
         row.time_on_target = nullable_text(safe_get(mission,
             {"TimeOnTargetStation","timeOnTargetStation","timeontargetstation","TimeOnTarget"}))
-        row.area = area_of(side,m.reference_point_guids)
+        row.area = area_of(point_index.by_id,m.reference_point_guids)
         return row, m.reference_point_guids
     end
     return row
@@ -309,17 +307,33 @@ function BRIDGE.observe(args, scenario, lineage, run_id)
 
     local append_mission = budget("missions",args.include_contacts and 14000 or 28000)
     if #args.mission_guids > 0 then
+        -- Per-poll only: never mask a changed roster, moving zone or reassignment.
+        local point_index, indexed = {}, {}
+        if #args.mission_guids > 1 then
+            local ok, list = pcall(ScenEdit_GetMissions, selector)
+            if ok and has(list) then
+                for _, mission in ipairs(collect(list)) do
+                    indexed[lower_text(object_guid(mission))] = mission
+                end
+            end
+        end
         for _, guid in ipairs(args.mission_guids) do
             local ok, row, points = pcall(function()
-                local mission = BRIDGE.require_side_mission_guid(selector,guid,"observation")
-                return mission_summary(mission,side,true)
+                local mission = indexed[lower_text(guid)]
+                -- Older builds may enumerate only IDs or thin objects.
+                local assigned = mission and safe_get(mission, {"unitlist","UnitList"})
+                if not has(assigned) then
+                    mission = BRIDGE.require_side_mission_guid(selector,guid,"observation")
+                    assigned = nil
+                end
+                return mission_summary(mission,side,point_index,assigned)
             end)
             if not ok then
                 table.insert(result.missing_mission_guids,guid)
                 mark(result.unavailable,"missions")
             elseif not append_mission(row) then break
             else
-                areas[guid] = points
+                areas[row.guid] = points
                 if has(row.assigned_unit_guids) then
                     for _, u in ipairs(row.assigned_unit_guids) do requested[u]=true end
                 else mark(result.unavailable,"assignments") end
@@ -329,7 +343,7 @@ function BRIDGE.observe(args, scenario, lineage, run_id)
         local ok, list = pcall(ScenEdit_GetMissions,selector)
         if ok and has(list) then
             for _, m in ipairs(collect(list)) do
-                local row = mission_summary(m,side,false)
+                local row = mission_summary(m,side,nil)
                 if row.guid == "" then mark(result.unavailable,"missions")
                 elseif not append_mission(row) then break end
             end

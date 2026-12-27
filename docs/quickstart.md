@@ -3,12 +3,12 @@
 本页用于把已经安装好的 bridge 跑通。完整安装和跨框架配置见
 [installation.md](installation.md)。
 
-`v0.10.0` 是 Preview / GitHub Pre-release。请在想定副本上完成首次验证。
+`v0.10.1` 是 Preview / GitHub Pre-release。请在想定副本上完成首次验证。
 
 ## 1. 安装固定版本
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.0/cmo_agent_bridge-0.10.0-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.1/cmo_agent_bridge-0.10.1-py3-none-any.whl"
 uv tool install --python 3.12 $wheel
 uv tool update-shell
 ```
@@ -125,7 +125,8 @@ cmo-bridge serve
   server 本身不会分发 Skill。
 
 重启 Agent 并新建会话，然后先要求它调用 `cmo_bridge_diagnose`；需要时由它在当前会话调用
-`cmo_bridge_prepare`。接着调用 `cmo_time_get_state`：想定正在运行时直接调用 `cmo_bridge_status`；
+`cmo_bridge_prepare`。接着调用 `cmo_time_get_state`，若有 `dialog` 先查看通知。
+没有弹窗时，想定正在运行就直接调用 `cmo_bridge_status`；
 想定已经暂停时调用 `cmo_simulation_pulse`，设置 `handshake=true`，由 Agent 自动短暂释放和复停。
 CLI 只用于安装、诊断和人工测试；Agent 正常工作应调用 `cmo_*` tools。
 
@@ -194,7 +195,9 @@ CLI 只用于安装、诊断和人工测试；Agent 正常工作应调用 `cmo_*
 `finality=scenario_end_event_snapshot` 不保证其他结束动作的加分/损失变更已经完成，因此精确
 最终评价需要与 Player Evaluation 和 Scoring Log 一并核对。暂停本身不是结束证明。
 
-如果画面停在 **Scenario End** 通知且报告暂不可用，请玩家先点 **OK**，再读取报告。
+如果画面停在 **Scenario End** 通知且报告暂不可用，先查看 `cmo_time_get_state`。
+在受托推演中，若 `dialog.type="scenario_end"` 且 `allowed_action="ok"`，Agent 可以用
+`cmo_dialog_acknowledge(dialog_id=dialog.id)` 确认通知，再读一次报告。否则请玩家点 **OK**。
 Build 1900.27 的自然到时和事件结束测试都要先确认通知；不要为此释放时间、重新握手或循环重试。
 
 ## 一个安全的首次任务

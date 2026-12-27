@@ -11,8 +11,11 @@ param(
     [long]$ExpectedCreateTimeUnixMs,
 
     [Parameter(Mandatory = $true)]
-    [ValidateSet("get", "pause", "resume", "set-rate", "play-1x")]
+    [ValidateSet("get", "pause", "resume", "set-rate", "play-1x", "acknowledge-dialog")]
     [string]$Action,
+
+    [ValidatePattern('^[0-9a-f]{64}$')]
+    [string]$DialogId,
 
     [ValidateRange(-1, 5)]
     [int]$RateCode = -1,
@@ -298,6 +301,34 @@ function Get-RunControl {
         }
 }
 
+function Import-DialogReader {
+    if ('CmoDialog' -as [type]) { return }
+    Add-Type -AssemblyName WindowsBase
+    Add-Type -AssemblyName Accessibility
+    Add-Type -Path (Join-Path $PSScriptRoot 'CmoDialog.cs') -ReferencedAssemblies @(
+        'System.dll'
+        [Windows.Automation.AutomationElement].Assembly.Location
+        [Windows.Automation.AutomationElementIdentifiers].Assembly.Location
+        [Windows.Rect].Assembly.Location
+        [Accessibility.IAccessible].Assembly.Location
+    )
+}
+
+function Read-CmoDialog {
+    Write-Phase "inspect_dialog"
+    try {
+        Import-DialogReader
+        return [CmoDialog]::Inspect($ProcessId, $ExpectedCreateTimeUnixMs)
+    }
+    catch {
+        # Do not discard a verified pause or treat an unreadable notice as no notice.
+        return @{
+            type = "unknown"; title = "CMO dialog inspection unavailable"; id = $null
+            text = $null; allowed_action = $null; message_count = 0
+        }
+    }
+}
+
 function Get-WindowContext {
     Write-Phase "process_identity"
     [Diagnostics.Process]$process = Assert-ProcessIdentity
@@ -319,10 +350,17 @@ function Get-WindowContext {
             -Details @{ pid = $ProcessId; window_handle = $handle.ToInt64() }
     }
     if (-not $root.Current.IsEnabled) {
+        $blocked = @{
+            pid = $ProcessId
+            window_handle = $handle.ToInt64()
+            window_title = [string]$root.Current.Name
+            process_start_time_unix_ms = $ExpectedCreateTimeUnixMs
+        }
+        $blocked.dialog = Read-CmoDialog
         Throw-UiFailure `
             -Code "MODAL_WINDOW" `
             -Message "CMO's main window is disabled by a modal window; time control was not attempted." `
-            -Details @{ pid = $ProcessId; window_handle = $handle.ToInt64() }
+            -Details $blocked
     }
 
     $runControl = Get-RunControl -Root $root
@@ -993,8 +1031,44 @@ try {
     $originalForegroundProcessId = [CmoForegroundWindow]::GetWindowProcessId(
         $originalForeground
     )
+    if ($Action -eq "acknowledge-dialog") {
+        $null = Assert-ProcessIdentity
+        Import-DialogReader
+        Write-Phase "verify_dialog"
+        $candidate = [CmoDialog]::Inspect($ProcessId, $ExpectedCreateTimeUnixMs)
+        if (!$DialogId -or !$candidate -or !$candidate.allowed_action -or $candidate.id -cne $DialogId) {
+            Throw-UiFailure -Code "DIALOG_CHANGED" -Message "Read the current CMO dialog again."
+        }
+        $script:ActionStatus = "possibly_applied"
+        Write-Phase "acknowledge_dialog"
+        try {
+            $closed = [CmoDialog]::Acknowledge($ProcessId, $ExpectedCreateTimeUnixMs, $DialogId)
+        }
+        finally {
+            Restore-OriginalForeground -OriginalForeground $originalForeground `
+                -OriginalProcessId $originalForegroundProcessId
+        }
+        $null = Assert-ProcessIdentity
+        $script:ActionStatus = "verified"
+        Write-Phase "dialog_closed"
+        Write-JsonResult ([ordered]@{
+            ok = $true
+            closed = $true
+            dialog = $closed
+        })
+        exit 0
+    }
     $context = Get-WindowContext
     $originalHandle = $context.handle
+    # A notice can arrive between the host preflight and this helper process.
+    if ($Action -in @("resume", "play-1x", "set-rate") -and
+        (Get-RunState -RunControl $context.run_control) -eq "paused") {
+        $notice = Read-CmoDialog
+        if ($notice) {
+            Throw-UiFailure -Code "DIALOG_PENDING" -Message "Inspect the pending CMO dialog first." `
+                -Details @{ dialog = $notice }
+        }
+    }
     switch ($Action) {
         "get" { }
         "pause" {
@@ -1064,6 +1138,9 @@ try {
             }
     }
     $snapshot = Get-Snapshot -Context $verified
+    if ($snapshot.state -eq "paused") {
+        $snapshot.dialog = Read-CmoDialog
+    }
     if ($Action -eq "pause" -and $snapshot.state -ne "paused") {
         Throw-UiFailure `
             -Code "ACTION_NOT_OBSERVED" `
@@ -1117,6 +1194,9 @@ catch {
             $recoveryVerified = Get-WindowContext
             $recoveryState = Get-RunState -RunControl $recoveryVerified.run_control
             $primaryDetails["safety_pause_verified"] = ($recoveryState -eq "paused")
+            if ($recoveryState -eq "paused") {
+                $primaryDetails["dialog"] = Read-CmoDialog
+            }
         }
         catch {
             $primaryDetails["safety_pause_verified"] = $false

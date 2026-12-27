@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -38,8 +39,10 @@ from cmo_agent_bridge.state.sqlite import StateDatabase
 from cmo_agent_bridge.transports.file_bridge.paths import FileBridgePaths
 from cmo_agent_bridge.transports.file_bridge.process_guard import ProcessInfo
 from cmo_agent_bridge.ui_time import (
+    DialogAcknowledgement,
     SimulationRunState,
     TimeRate,
+    UiDialog,
     UiTimeState,
 )
 
@@ -86,6 +89,14 @@ class _FakeUiTimeController:
         self.set_rate_error = set_rate_error
         self.calls: list[tuple[str, TimeRate | None]] = []
         self.played = asyncio.Event()
+
+    async def acknowledge_dialog(self, dialog_id: str) -> DialogAcknowledgement:
+        dialog = self.state.dialog
+        self.calls.append(("acknowledge", None))
+        if dialog is None or dialog.id != dialog_id or not dialog.allowed_action:
+            raise BridgeError(ErrorCode.STATE_CONFLICT, "dialog changed")
+        self.state = _ui_state(self.state.state, self.state.rate)
+        return DialogAcknowledgement(closed=True, dialog=dialog)
 
     async def get_state(self) -> UiTimeState:
         self.calls.append(("get_state", None))
@@ -532,6 +543,75 @@ async def test_running_cmo_backed_execute_reaches_bridge_application(
 
 
 @pytest.mark.asyncio
+async def test_dialog_blocks_pulse_and_resume_and_can_be_closed_without_polling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dialog = UiDialog(
+        id="b" * 64,
+        type="message",
+        title="1 new messages of type: Unit Lost",
+        text="Aircraft lost",
+        message_count=1,
+        allowed_action="close",
+    )
+    controller = _FakeUiTimeController(
+        replace(_ui_state(SimulationRunState.PAUSED, TimeRate.X15), dialog=dialog)
+    )
+    manager, queue, application = _manager(tmp_path, monkeypatch, controller=controller)
+    assert (await manager.time_get_state()).dialog == dialog
+    outcome = await manager.execute("unit.combat_status.get", {})
+    assert outcome.error
+    details = cast(dict[str, JsonValue], outcome.error["details"])
+    assert details["dialog"] == dialog.model_dump(mode="json")
+    assert details["next_tool"] == "cmo_dialog_acknowledge"
+    with pytest.raises(BridgeError, match="pending dialog"):
+        await manager.time_set(state="running")
+    with pytest.raises(BridgeError, match="pending dialog"):
+        await manager.simulation_pulse(handshake=True)
+    assert all(action == "get_state" for action, _ in controller.calls)
+    with pytest.raises(BridgeError, match="dialog changed"):
+        await manager.dialog_acknowledge("a" * 64)
+    closed = await manager.dialog_acknowledge("b" * 64)
+    assert closed.closed and closed.dialog == dialog
+    assert controller.state == _ui_state(SimulationRunState.PAUSED, TimeRate.X15)
+    assert not application.calls and not queue.wait_calls
+
+
+@pytest.mark.asyncio
+async def test_known_modal_exposes_dialog_but_not_an_invented_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dialog = UiDialog(
+        id="d" * 64,
+        type="scenario_end",
+        title="Scenario End",
+        text="Completed",
+        message_count=1,
+        allowed_action="ok",
+    )
+    controller = _FakeUiTimeController(
+        _ui_state(SimulationRunState.RUNNING, TimeRate.X15),
+        get_state_error=BridgeError(
+            ErrorCode.STATE_CONFLICT,
+            "Modal",
+            {
+                "helper_code": "MODAL_WINDOW",
+                "dialog": dialog.model_dump(mode="json"),
+                "pid": 42,
+                "window_handle": 43,
+                "window_title": "Sea of Fire",
+                "process_start_time_unix_ms": 1234,
+            },
+        ),
+    )
+    manager, _, application = _manager(tmp_path, monkeypatch, controller=controller)
+    result = await manager.time_get_state()
+    assert result.state == "blocked" and result.rate_code is None and result.multiplier is None
+    assert result.dialog == dialog and result.process_create_time == 1.234
+    assert not application.calls
+
+
+@pytest.mark.asyncio
 async def test_modal_window_blocks_lua_exchange_before_publication(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -565,15 +645,17 @@ async def test_modal_window_blocks_lua_exchange_before_publication(
 
 
 @pytest.mark.asyncio
-async def test_only_stalled_observation_rechecks_modal_without_retry(
+@pytest.mark.parametrize("op", ["observation.get", "unit.combat_status.get", "scenario.get"])
+async def test_stalled_read_rechecks_modal_without_retry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    op: str,
 ) -> None:
     controller = _FakeUiTimeController(_ui_state(SimulationRunState.RUNNING, TimeRate.X15))
     application = _BlockingBridgeApplication()
     manager, _, _ = _manager(tmp_path, monkeypatch, controller=controller, application=application)
     monkeypatch.setattr("cmo_agent_bridge.mcp_runtime._OBSERVATION_RECHECK_SECONDS", 0.03)
-    reading = asyncio.create_task(manager.execute("observation.get", {}))
+    reading = asyncio.create_task(manager.execute(op, {}))
     await asyncio.wait_for(application.started.wait(), timeout=2)
     controller.get_state_error = BridgeError(
         ErrorCode.STATE_CONFLICT, "popup", {"helper_code": "MODAL_WINDOW"}
@@ -586,6 +668,81 @@ async def test_only_stalled_observation_rechecks_modal_without_retry(
     )
     assert controller.calls == [("get_state", None), ("get_state", None)]
     assert not application.calls
+
+
+@pytest.mark.asyncio
+async def test_read_notices_manual_pause_after_first_probe_and_releases_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _FakeUiTimeController(_ui_state(SimulationRunState.RUNNING, TimeRate.X15))
+    application = _BlockingBridgeApplication()
+    manager, _, _ = _manager(tmp_path, monkeypatch, controller=controller, application=application)
+    monkeypatch.setattr(runtime_module, "_OBSERVATION_RECHECK_SECONDS", 0.01)
+    async with asyncio.timeout(2):
+        reading = asyncio.create_task(manager.execute("unit.combat_status.get", {}))
+        await application.started.wait()
+        while len(controller.calls) < 2:
+            await asyncio.sleep(0.001)
+        controller.state = _ui_state(SimulationRunState.PAUSED, TimeRate.X15)
+        outcome = await reading
+        assert outcome.error is not None
+        details = cast(dict[str, JsonValue], outcome.error["details"])
+        assert details["observed_state"] == "paused"
+        assert details["phase"] == "awaiting_read"
+        assert details["operation"] == "unit.combat_status.get"
+        assert details["retry_suppressed"]
+        assert not application.calls
+        assert (await manager.time_get_state()).state is SimulationRunState.PAUSED
+        controller.state = _ui_state(SimulationRunState.RUNNING, TimeRate.X15)
+        application.release.set()
+        assert (await manager.execute("scenario.get", {})).ok
+        assert application.calls == [("scenario.get", {}, None)]
+
+
+@pytest.mark.asyncio
+async def test_completed_read_wins_and_cleans_up_an_inflight_ui_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probing, cancelled = asyncio.Event(), asyncio.Event()
+
+    class SlowProbe(_FakeUiTimeController):
+        async def get_state(self) -> UiTimeState:
+            if self.calls:
+                probing.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            return await super().get_state()
+
+    controller = SlowProbe(_ui_state(SimulationRunState.RUNNING, TimeRate.X1))
+    application = _BlockingBridgeApplication()
+    manager, _, _ = _manager(tmp_path, monkeypatch, controller=controller, application=application)
+    monkeypatch.setattr(runtime_module, "_OBSERVATION_RECHECK_SECONDS", 0.01)
+    async with asyncio.timeout(2):
+        reading = asyncio.create_task(manager.execute("scenario.get", {}))
+        await probing.wait()
+        application.release.set()
+        assert (await reading).ok
+    assert cancelled.is_set() and application.calls == [("scenario.get", {}, None)]
+
+
+@pytest.mark.asyncio
+async def test_no_inflight_monitor_for_effectful_operation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _FakeUiTimeController(_ui_state(SimulationRunState.RUNNING, TimeRate.X15))
+    application = _BlockingBridgeApplication()
+    manager, _, _ = _manager(tmp_path, monkeypatch, controller=controller, application=application)
+    monkeypatch.setattr(runtime_module, "_OBSERVATION_RECHECK_SECONDS", 0.01)
+    writing = asyncio.create_task(manager.execute("unit.set", {}))
+    await asyncio.wait_for(application.started.wait(), 1)
+    controller.state = _ui_state(SimulationRunState.PAUSED, TimeRate.X15)
+    await asyncio.sleep(0.04)
+    assert not writing.done()
+    application.release.set()
+    assert (await writing).ok
+    assert controller.calls == [("get_state", None)]
 
 
 @pytest.mark.asyncio
@@ -796,6 +953,40 @@ async def test_time_set_identifies_failed_phase_without_retrying(
     assert controller.calls == (
         [("get_state", None)] if pre_read else [("get_state", None), ("pause", None)]
     )
+
+
+@pytest.mark.asyncio
+async def test_new_notice_during_resume_reports_the_verified_stop_and_next_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class RapidPause(_FakeUiTimeController):
+        async def resume(self, rate: TimeRate | None = None) -> UiTimeState:
+            raise BridgeError(
+                ErrorCode.STATE_CONFLICT,
+                "Not running after resume",
+                {
+                    "helper_code": "ACTION_NOT_OBSERVED",
+                    "safety_pause_verified": True,
+                    "phase_history": [{"phase": "inspect_dialog"}],
+                    "dialog": {
+                        "id": "b" * 64,
+                        "type": "message",
+                        "title": "Unit Lost",
+                        "text": "Aircraft lost",
+                        "message_count": 1,
+                        "allowed_action": "close",
+                    },
+                },
+            )
+
+    controller = RapidPause(_ui_state(SimulationRunState.PAUSED, TimeRate.X15))
+    manager, _, _ = _manager(tmp_path, monkeypatch, controller=controller)
+    with pytest.raises(BridgeError, match="paused again") as err:
+        await manager.time_set(state="running")
+    details = err.value.details
+    assert details["observed_state"] == "paused" and details["safety_pause_verified"]
+    assert details["next_tool"] == "cmo_dialog_acknowledge" and "phase_history" not in details
+    assert controller.calls == [("get_state", None)]
 
 
 @pytest.mark.asyncio

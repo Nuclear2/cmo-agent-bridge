@@ -42,7 +42,7 @@ from cmo_agent_bridge.message_log import (
     MessageLogStatusResult,
     NativeMessageLogService,
 )
-from cmo_agent_bridge.operations.kinds import ExecutionTarget
+from cmo_agent_bridge.operations.kinds import ExecutionTarget, OperationClass
 from cmo_agent_bridge.operations.models import (
     BridgeStatusResult,
     ScenarioContextResult,
@@ -73,8 +73,10 @@ from cmo_agent_bridge.state.sqlite import StateDatabase
 from cmo_agent_bridge.transports.file_bridge.paths import FileBridgePaths
 from cmo_agent_bridge.transports.file_bridge.lock import RootLock
 from cmo_agent_bridge.ui_time import (
+    DialogAcknowledgement,
     SimulationRunState,
     TimeRate,
+    UiDialog,
     UiTimeController,
     UiTimeState,
 )
@@ -87,7 +89,7 @@ _ERROR_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(
 RuntimeState = Literal["ready", "unconfigured", "not_prepared", "error"]
 _T = TypeVar("_T")
 _LOGGER = logging.getLogger(__name__)
-_OBSERVATION_RECHECK_SECONDS = 5.0
+_OBSERVATION_RECHECK_SECONDS = 2.0
 _TERMINAL_QUEUE_STATES = frozenset(
     {
         OperationQueueState.COMPLETED,
@@ -199,13 +201,14 @@ class McpBridgePrepareResult(BaseModel):
 class McpTimeState(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    state: SimulationRunState
-    rate_code: int = Field(ge=0, le=5)
+    state: SimulationRunState | Literal["blocked"]
+    rate_code: int | None = Field(ge=0, le=5)
     multiplier: int | None = Field(ge=1)
     process_pid: int = Field(ge=1)
     process_create_time: float = Field(ge=0, allow_inf_nan=False)
     window_handle: int = Field(gt=0)
     window_title: str
+    dialog: UiDialog | None = None
 
 
 class McpTimeSetResult(BaseModel):
@@ -246,6 +249,8 @@ class McpSimulationPulseResult(BaseModel):
 class UiTimeControllerPort(Protocol):
     async def get_state(self) -> UiTimeState: ...
 
+    async def acknowledge_dialog(self, dialog_id: str) -> DialogAcknowledgement: ...
+
     async def pause(self) -> UiTimeState: ...
 
     async def resume(self, rate: TimeRate | None = None) -> UiTimeState: ...
@@ -275,7 +280,34 @@ def _time_state(state: UiTimeState) -> McpTimeState:
         process_create_time=state.process.create_time,
         window_handle=state.window_handle,
         window_title=state.window_title,
+        dialog=state.dialog,
     )
+
+
+def _dialog_details(dialog: UiDialog) -> dict[str, object]:
+    if not dialog.allowed_action:
+        step = "Leave this dialog open for the player. Do not resume or retry."
+    elif dialog.type == "scenario_end":
+        step = "Confirm Scenario End with its exact ID, then read the end report. Do not resume."
+    else:
+        step = (
+            "Read the notice, acknowledge this dialog.id, then inspect every returned page "
+            "and the queue before deciding whether to resume."
+        )
+    return {
+        "dialog": dialog.model_dump(mode="json"),
+        "next_tool": "cmo_dialog_acknowledge" if dialog.allowed_action else None,
+        "next_step": step,
+    }
+
+
+def _check_no_dialog(state: UiTimeState) -> None:
+    if state.dialog is not None:
+        raise BridgeError(
+            ErrorCode.STATE_CONFLICT,
+            "CMO has a pending dialog; clock not changed",
+            _dialog_details(state.dialog),
+        )
 
 
 def _time_control_error(error: BridgeError) -> McpTimeControlError:
@@ -662,6 +694,7 @@ class McpRuntimeManager:
                     runtime,
                     operation,
                     execute_application,
+                    monitor_read=contract.base_class is OperationClass.READ,
                 )
             return await execute_application()
         except BridgeError as error:
@@ -672,48 +705,60 @@ class McpRuntimeManager:
         runtime: ApplicationRuntime,
         operation: str,
         action: Callable[[], Awaitable[_T]],
+        *,
+        monitor_read: bool = False,
     ) -> _T:
         """Serialize a poll-dependent exchange with UI time control.
 
         Holding both gates through the exchange closes the gap in which another bridge
         client could pause CMO after the preflight but before request publication.  CMO
-        itself or a human can still pause independently, so the transport deadline remains
-        authoritative for an already-published request.
+        itself or a human can still pause independently. Monitor only known read-only
+        exchanges; never interrupt an effectful or dynamically classified operation.
         """
 
         async with self._ui_gate:
             async with self._new_ui_lock(runtime):
                 await self._raise_if_cmo_is_paused(operation)
-                if operation == "observation.get":
-                    return await self._observe_while_running(action)
+                if monitor_read:
+                    return await self._read_while_running(operation, action)
                 return await action()
         raise RuntimeError("UI coordination lock unexpectedly suppressed CMO exchange")
 
-    async def _observe_while_running(self, action: Callable[[], Awaitable[_T]]) -> _T:
-        # A message or Scenario End can stop callbacks *after* the preflight.
-        # Only probe a slow, read-only observation, under the existing UI gate.
-        # Never publish a second request, or abandon an in-flight mutation.
+    async def _read_while_running(self, operation: str, action: Callable[[], Awaitable[_T]]) -> _T:
+        async def monitor() -> None:
+            while True:
+                await asyncio.sleep(_OBSERVATION_RECHECK_SECONDS)
+                await self._raise_if_cmo_is_paused(operation)
+
+        # Race the UI probe, not the transport timeout. A response that arrives
+        # while UIA is busy wins; the normal fast path performs no extra UI read.
         pending = asyncio.ensure_future(action())
+        probe = asyncio.create_task(monitor())
         try:
-            done, _ = await asyncio.wait({pending}, timeout=_OBSERVATION_RECHECK_SECONDS)
-            if not done:
+            await asyncio.wait((pending, probe), return_when=asyncio.FIRST_COMPLETED)
+            if not pending.done():
                 try:
-                    await self._raise_if_cmo_is_paused("observation.get")
+                    await probe
                 except BridgeError as error:
-                    if not pending.done():
-                        raise BridgeError(
-                            error.code,
-                            "CMO stopped while awaiting a read-only observation; not retried",
-                            {
-                                **error.details,
-                                "next_step": "Check end report, clock and messages before resuming.",
-                            },
-                        ) from error
+                    raise BridgeError(
+                        error.code,
+                        "CMO stopped during a read-only request; not retried",
+                        {
+                            **error.details,
+                            "phase": "awaiting_read",
+                            "next_step": (
+                                error.details["next_step"]
+                                if error.details.get("dialog")
+                                else "Check end report, clock and messages before resuming."
+                            ),
+                        },
+                    ) from error
             return await pending
         finally:
-            if not pending.done():
-                pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
+            # Await normal read cancellation/idle publication before releasing either lock.
+            pending.cancel()
+            probe.cancel()
+            await asyncio.gather(pending, probe, return_exceptions=True)
 
     async def _raise_if_cmo_is_paused(self, operation: str) -> None:
         try:
@@ -736,6 +781,8 @@ class McpRuntimeManager:
                         ),
                     }
                 )
+                if details.get("dialog"):
+                    details.update(_dialog_details(UiDialog.model_validate(details["dialog"])))
                 raise BridgeError(
                     ErrorCode.SCENARIO_NOT_ADVANCING,
                     "CMO is blocked by a modal window; the Lua-backed operation was not published",
@@ -767,6 +814,7 @@ class McpRuntimeManager:
                     "the current rate, open an explicit 1x read window with cmo_time_set, "
                     "complete the planned read batch, and restore pause in cleanup."
                 ),
+                **(_dialog_details(observed.dialog) if observed.dialog else {}),
             },
         )
 
@@ -881,8 +929,34 @@ class McpRuntimeManager:
         runtime = await self._ensure_runtime()
         async with self._ui_gate:
             async with self._new_ui_lock(runtime):
-                return _time_state(await self._require_ui_controller().get_state())
+                try:
+                    return _time_state(await self._require_ui_controller().get_state())
+                except BridgeError as error:
+                    details = error.details
+                    if details.get("helper_code") != "MODAL_WINDOW" or not details.get("dialog"):
+                        raise
+                    # A disabled main window has no reliable run or rate readback.
+                    return McpTimeState.model_validate(
+                        {
+                            "state": "blocked",
+                            "rate_code": None,
+                            "multiplier": None,
+                            "process_pid": details["pid"],
+                            "process_create_time": float(str(details["process_start_time_unix_ms"]))
+                            / 1000,
+                            "window_handle": details["window_handle"],
+                            "window_title": details["window_title"],
+                            "dialog": details["dialog"],
+                        }
+                    )
         raise RuntimeError("UI coordination lock unexpectedly suppressed state read")
+
+    async def dialog_acknowledge(self, dialog_id: str) -> DialogAcknowledgement:
+        runtime = await self._ensure_runtime()
+        async with self._ui_gate:
+            async with self._new_ui_lock(runtime):
+                return await self._require_ui_controller().acknowledge_dialog(dialog_id)
+        raise RuntimeError("UI coordination lock unexpectedly suppressed dialog acknowledgement")
 
     async def time_set(
         self,
@@ -901,6 +975,8 @@ class McpRuntimeManager:
                 try:
                     before_raw = await controller.get_state()
                     current = before_raw
+                    if target_state is SimulationRunState.RUNNING or target_rate is not None:
+                        _check_no_dialog(current)
                     if target_state is SimulationRunState.PAUSED:
                         if current.state is SimulationRunState.RUNNING:
                             phase = "pause"
@@ -926,6 +1002,14 @@ class McpRuntimeManager:
                     details["action_may_have_applied"] = mutation_completed or (
                         phase != "pre_read" and details.get("action_may_have_applied", True)
                     )
+                    if details.get("dialog") and "next_step" not in details:
+                        details.update(_dialog_details(UiDialog.model_validate(details["dialog"])))
+                        details.pop("phase_history", None)
+                        if details.get("safety_pause_verified"):
+                            details["observed_state"] = "paused"
+                            raise BridgeError(
+                                error.code, "CMO paused again with a pending dialog", details
+                            ) from error
                     raise BridgeError(error.code, error.message, details) from error
                 # Every controller mutation already returns a verified snapshot. Re-reading
                 # would launch another helper and introduce another failure after success.
@@ -980,6 +1064,7 @@ class McpRuntimeManager:
                 )
                 controller = self._require_ui_controller()
                 before_raw = await controller.get_state()
+                _check_no_dialog(before_raw)
                 if before_raw.state is not SimulationRunState.PAUSED:
                     raise BridgeError(
                         ErrorCode.STATE_CONFLICT,
@@ -1267,6 +1352,7 @@ class McpRuntimeManager:
             runtime,
             "scenario.get",
             lambda: runtime.application.execute("scenario.get", {}),
+            monitor_read=True,
         )
         if not outcome.ok:
             error = outcome.error or {}

@@ -43,7 +43,7 @@ from cmo_agent_bridge.operations.models import (
     ScenarioContextResult,
 )
 from cmo_agent_bridge.state.models import HostRequestState
-from cmo_agent_bridge.ui_time import SimulationRunState
+from cmo_agent_bridge.ui_time import DialogAcknowledgement, SimulationRunState
 
 
 _ERROR_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(
@@ -288,6 +288,11 @@ class _FakeApplication:
     async def time_get_state(self) -> McpTimeState:
         return self.time_state
 
+    async def dialog_acknowledge(self, dialog_id: str) -> DialogAcknowledgement:
+        dialog = self.time_state.dialog
+        assert dialog and dialog.id == dialog_id
+        return DialogAcknowledgement(closed=True, dialog=dialog)
+
     async def time_set(
         self,
         *,
@@ -296,6 +301,7 @@ class _FakeApplication:
     ) -> McpTimeSetResult:
         before = self.time_state
         code = before.rate_code if rate_code is None else rate_code
+        assert code is not None
         self.time_state = before.model_copy(
             update={
                 "state": SimulationRunState(state),
@@ -1166,6 +1172,7 @@ async def test_server_exposes_local_tools_with_operation_annotations() -> None:
         "cmo_message_log_status",
         "cmo_message_log_read",
         "cmo_time_get_state",
+        "cmo_dialog_acknowledge",
         "cmo_time_set",
         "cmo_simulation_pulse",
         "cmo_request_get",
@@ -1289,6 +1296,7 @@ async def test_server_exposes_local_tools_with_operation_annotations() -> None:
         "cmo_unit_mission_queue_set",
         "cmo_end_capture_ensure",
         "cmo_bridge_prepare",
+        "cmo_dialog_acknowledge",
         "cmo_time_set",
         "cmo_simulation_pulse",
         "cmo_request_cancel",
@@ -1454,6 +1462,9 @@ async def test_final_campaign_contract_is_reflected_in_mcp_input_schemas() -> No
         schema = cast(dict[str, JsonValue], tools_by_name[tool_name].inputSchema)
         properties = cast(dict[str, JsonValue], schema["properties"])
         return cast(dict[str, JsonValue], properties[field_name])
+
+    assert property_schema("cmo_dialog_acknowledge", "dialog_id")["pattern"] == "^[0-9a-f]{64}$"
+    assert "scenario_message" in str(property_schema("cmo_watch", "message_cursor")["description"])
 
     def any_of(tool_name: str, field_name: str) -> list[dict[str, JsonValue]]:
         field_schema = property_schema(tool_name, field_name)

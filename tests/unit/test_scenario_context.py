@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -258,6 +261,7 @@ async def test_offline_uses_file_side_without_a_live_guid(tmp_path: Path, extens
     root, path = _root_and_scenario(tmp_path)
     path = path.rename(path.with_suffix(extension))
     payload = _success_payload(briefing="<b>本方简报</b>")
+    payload["units_incomplete"] = True
     payload["snapshot"] = dict(
         scenario_guid="SCEN1",
         title="Empty test",
@@ -279,6 +283,7 @@ async def test_offline_uses_file_side_without_a_live_guid(tmp_path: Path, extens
     assert result.side_briefing == "本方简报"
     assert result.source == "saved_file" and not result.live_scenario_identity_verified
     assert result.units == [] and result.missions == []
+    assert any("unit references" in warning for warning in result.warnings)
     command = runner.calls[0][0]
     assert "-SavedSnapshot" in command and "-PlayerSideGuid" not in command
     with pytest.raises(BridgeError):
@@ -303,3 +308,55 @@ def test_packaged_script_deserializes_only_the_selected_side() -> None:
     assert script.count("::FromXML") == 1
     assert 'root.Name -ne "Scenario"' in script
     assert 'root.Name -ne "ContentScenario"' in script
+
+
+@pytest.mark.skipif(os.name != "nt", reason="uses the Windows saved-scenario reader")
+def test_saved_units_resolve_leads_before_side_filter_dedup_and_paging() -> None:
+    powershell = shutil.which("powershell.exe")
+    assert powershell
+    path = (
+        Path(__file__).parents[2] / "src/cmo_agent_bridge/host_assets/scenario_context_reader.ps1"
+    )
+    script = r"""
+      $ErrorActionPreference = "Stop"
+      $reader = Get-Content -LiteralPath $env:CMO_READER -Raw
+      . ([scriptblock]::Create($reader.Substring(
+        $reader.IndexOf('function Field('),
+        $reader.IndexOf('try {', $reader.IndexOf('function SavedData(')) - $reader.IndexOf('function Field(')
+      )))
+      [xml]$doc = '<Scenario>
+        <Side><ID>S1</ID><Name>Blue</Name></Side>
+        <ActiveUnits>
+          <Aircraft><ID>A</ID></Aircraft>
+          <Aircraft><ID>B</ID><Side>Red</Side></Aircraft>
+          <Aircraft><ID>c</ID><Side>S1</Side><Name>Wingman</Name></Aircraft>
+          <Group><ID>G</ID><Side>S1</Side><GroupLead>
+            <Aircraft><ID>a</ID><Side>Blue</Side><Name>Lead</Name><AssignedMission>M</AssignedMission></Aircraft>
+            <Aircraft><ID>orphan</ID><Side>S1</Side></Aircraft>
+          </GroupLead></Group>
+          <Aircraft><ID>C</ID></Aircraft>
+          <Aircraft><ID>conflict</ID><Side>S1</Side></Aircraft>
+          <Aircraft><ID>conflict</ID><Side>Red</Side></Aircraft>
+          <Aircraft><ID>missing</ID></Aircraft>
+        </ActiveUnits>
+      </Scenario>'
+      $Section = 'units'
+      $Limit = 1
+      $incomplete = $false
+      foreach ($Offset in 0..3) {
+        $s = SavedData $doc.Scenario $doc.Scenario.Side ([ref]$incomplete)
+        if (!$incomplete -or $s.unit_count -ne 3) { throw 'Expected three unambiguous units' }
+        if ($Offset -eq 0 -and $s.units[0].mission_guid -ne 'M') { throw 'Lost lead assignment' }
+        if ($Offset -eq 3 -and $s.units.Length) { throw 'Extra unit page' }
+        foreach ($unit in $s.units) { [Console]::Out.Write($unit.guid) }
+      }
+    """
+    result = subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+        env={**os.environ, "CMO_READER": str(path)},
+        capture_output=True,
+        timeout=15,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    assert result.stdout == b"acG"
