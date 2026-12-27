@@ -283,10 +283,11 @@ if (Test-Path -LiteralPath $UserHome -PathType Leaf) {
     throw "User home is a file, not a directory: '$UserHome'."
 }
 
+# Leave room for nested Skill references when the Windows TEMP path is long.
 $workingDirectory = Join-Path ([IO.Path]::GetTempPath()) (
-    'cmo-agent-bridge-install-{0}' -f [guid]::NewGuid().ToString('N')
+    'cab-{0}' -f [guid]::NewGuid().ToString('N')
 )
-$extractDirectory = Join-Path $workingDirectory 'extracted'
+$extractDirectory = Join-Path $workingDirectory 'pkg'
 New-Item -ItemType Directory -Force -Path $extractDirectory | Out-Null
 
 $stagedPlugin = $null
@@ -306,7 +307,9 @@ try {
     Assert-SafeZipEntries `
         -ArchivePath $resolvedBundlePath `
         -DestinationDirectory $extractDirectory
-    Expand-Archive -LiteralPath $resolvedBundlePath -DestinationPath $extractDirectory -Force
+    # This per-install directory is empty. Use the overload shared by Windows
+    # PowerShell 5.1 and PowerShell 7; no overwrite-capable archive module is needed.
+    [IO.Compression.ZipFile]::ExtractToDirectory($resolvedBundlePath, $extractDirectory)
 
     $pluginSource = Join-Path $extractDirectory 'plugins\cmo-agent-bridge'
     Assert-PluginBundle -PluginDirectory $pluginSource -ExpectedVersion $Version
@@ -316,9 +319,14 @@ try {
     $marketplacePath = Join-Path $UserHome '.agents\plugins\marketplace.json'
     New-Item -ItemType Directory -Force -Path $pluginParent | Out-Null
 
-    $transactionId = [guid]::NewGuid().ToString('N')
-    $stagedPlugin = Join-Path $pluginParent ".${PluginName}.install.$transactionId"
-    $backupPlugin = Join-Path $pluginParent ".${PluginName}.backup.$transactionId"
+    # Keep both temporary names short, and never claim another installer's files.
+    do {
+        $transactionId = [IO.Path]::GetRandomFileName()
+        $stagePath = Join-Path $pluginParent ".cab-new-$transactionId"
+        $backupPath = Join-Path $pluginParent ".cab-old-$transactionId"
+    } while ((Test-Path -LiteralPath $stagePath) -or (Test-Path -LiteralPath $backupPath))
+    $stagedPlugin = $stagePath
+    $backupPlugin = $backupPath
     Copy-Item -Recurse -Force -LiteralPath $pluginSource -Destination $stagedPlugin
     Assert-PluginBundle -PluginDirectory $stagedPlugin -ExpectedVersion $Version
 

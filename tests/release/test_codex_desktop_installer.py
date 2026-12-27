@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tempfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -128,6 +129,29 @@ def test_installer_creates_desktop_plugin_and_personal_marketplace(tmp_path: Pat
     assert "does not install uv" in result.stdout
 
 
+def test_installer_handles_nested_skill_under_long_windows_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Use the actual Skill layout and leave the final path within MAX_PATH.
+    with tempfile.TemporaryDirectory(prefix="cab") as folder:
+        root = Path(folder)
+        scratch = root / ("t" * max(1, 120 - len(folder)))
+        scratch.mkdir()
+        monkeypatch.setenv("TMP", str(scratch))
+        monkeypatch.setenv("TEMP", str(scratch))
+        user_home = root / ("u" * max(1, 139 - len(folder)))
+        bundle = _write_bundle(root / "plugin.zip")
+        reference = "skills/operate-cmo/references/operational-planning.md"
+        with zipfile.ZipFile(bundle, "a") as archive:
+            archive.writestr(f"plugins/cmo-agent-bridge/{reference}", "planning")
+
+        result = _run_installer(bundle, user_home)
+
+        assert result.returncode == 0, result.stderr
+        assert (_plugin_path(user_home) / reference).read_text() == "planning"
+        assert not list(scratch.glob("cab-*"))
+
+
 def test_installer_preserves_unrelated_marketplace_data(tmp_path: Path) -> None:
     bundle = _write_bundle(tmp_path / "plugin.zip")
     user_home = tmp_path / "home"
@@ -194,8 +218,10 @@ def test_installer_is_idempotent_and_replaces_only_its_managed_plugin(tmp_path: 
     assert second_result.returncode == 0, second_result.stderr
     assert (_plugin_path(user_home) / "content-marker.txt").read_text() == "second"
     assert unrelated.read_text() == "keep"
-    transaction_artifacts = list((user_home / ".codex" / "plugins").glob(".cmo-agent-bridge.*"))
-    assert transaction_artifacts == []
+    assert {p.name for p in _plugin_path(user_home).parent.iterdir()} == {
+        "cmo-agent-bridge",
+        "unrelated",
+    }
     marketplace = json.loads(_marketplace_path(user_home).read_text(encoding="utf-8-sig"))
     assert sum(plugin.get("name") == "cmo-agent-bridge" for plugin in marketplace["plugins"]) == 1
 
@@ -222,8 +248,7 @@ def test_invalid_bundle_does_not_modify_existing_installation(tmp_path: Path) ->
     assert original_plugin.read_text(encoding="utf-8") == "untouched"
     assert not (existing_plugin / "content-marker.txt").exists()
     assert marketplace_path.read_text(encoding="utf-8") == original_marketplace
-    transaction_artifacts = list((user_home / ".codex" / "plugins").glob(".cmo-agent-bridge.*"))
-    assert transaction_artifacts == []
+    assert list(_plugin_path(user_home).parent.iterdir()) == [existing_plugin]
 
 
 def test_invalid_marketplace_rolls_back_existing_plugin(tmp_path: Path) -> None:
