@@ -12,7 +12,7 @@
 
 ![CMO Agent Bridge：在 Windows 上连接 Agent 与 Command: Modern Operations](docs/assets/cmo-agent-bridge-cover.png)
 
-[下载 v0.9.0](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.9.0) ·
+[下载 v0.10.0](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.10.0) ·
 [快速上手](docs/quickstart.md) ·
 [各框架安装](docs/frameworks/README.md) ·
 [CMO Lua API](https://commandlua.github.io/)
@@ -33,8 +33,8 @@ ROE、时间限制与胜负标准，再开始态势评估和部署；其他阵�
 单位深读战备、载荷和库存。这样既能看清数百个单位的整体编成，也不会把时间和上下文浪费在无关
 单位的完整字段上。
 
-> **v0.9.0 预览版。** 新功能在 Windows、CMO Build 1900.27 上用想定副本测试。
-> [查看实测结果和已知限制](docs/validation-0.9.0.md)。
+> **v0.10.0 预览版。** 新功能在 Windows、CMO Build 1900.27 上用想定副本测试。
+> [查看实测结果和已知限制](docs/validation-0.10.0.md)。
 
 ## 你可以直接这样说
 
@@ -45,6 +45,9 @@ ROE、时间限制与胜负标准，再开始态势评估和部署；其他阵�
 > 暂时不要修改想定。
 
 > 在现有两个 CAP 区中间创建一个新任务区，把所有 J-36 分配过去；完成后读回任务和分配结果。
+
+> 看看这支 CAP 到底飞起来几架，有几架在区内。再观察 5 分钟想定时间，出现新接触或
+> 有飞机受损就告诉我，不用替我暂停。
 
 > 以 `SCENARIO_AUTHOR` 模式，为这个想定添加一个进入区域后触发的增援事件，并检查触发器、
 > 条件和动作是否关联正确。
@@ -84,7 +87,7 @@ uv --version
 $installer = Join-Path $env:TEMP "install-codex-desktop.ps1"
 Invoke-WebRequest `
   -UseBasicParsing `
-  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.9.0/install-codex-desktop.ps1" `
+  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.0/install-codex-desktop.ps1" `
   -OutFile $installer
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
 ```
@@ -136,7 +139,7 @@ OpenCode、Cursor、Qoder 和通用 MCP 客户端的配置见[各框架安装](d
 插件仍固定使用同版本 wheel：
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.9.0/cmo_agent_bridge-0.9.0-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.0/cmo_agent_bridge-0.10.0-py3-none-any.whl"
 ```
 
 升级已有安装时，先用旧/当前版本确认 `cmo_queue_status` 中 `queued=0`、`active=0`，并让 worker
@@ -232,9 +235,24 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 `no_new_flights` 和实际时间。已有航线默认保留，局部修改按航点 ID 和序号操作。**重新生成可能清空
 旧航线**，只有明确要整体替换时才传入全部现有 flight ID。如果返回 `flights_removed`，请停下来检查。
 
+## 从计划到执行
+
+想一次建好几支任务时，Agent 可以先用 `cmo_plan_preview` 核对任务区、前置关系和编队数量。
+预览在本机完成，不会动游戏。确认方案后，`cmo_plan_apply` 把最多 8 支新任务作为一条命令入队，
+由 CMO 在一次轮询里建区、建任务、设置参数和分配单位。默认保持未激活。中途出错会停在具体步骤，
+已经完成的修改可能保留，先查回执再补缺。
+
+用 `cmo_mission_execution_get` 查看执行进度。比如一支四机编队起飞，CMO 可能同时列出
+4 架飞机和 1 个编队。报告会把编队单列，并区分已分配、已出动、正在区域内的数量。
+
+想知道「刚才发生了什么」，让 Agent 在操作前用 `cmo_situation_delta` 记一个检查点，事后用
+同一个游标比较。想等到出现某种变化再看，则用 `cmo_watch`。它只在这次调用期间采样，默认不会
+暂停或改变倍速。高倍速下可能跨过指定时刻，短暂变化也可能落在两次采样之间。
+[调用示例](plugins/cmo-agent-bridge/skills/operate-cmo/references/mission-workflows.md)
+
 ## 写操作与暂停
 
-v0.2.0 会把普通写操作先持久化到本地 FIFO 队列，工具立即返回
+普通写操作会先写入本机的 FIFO 队列，工具立即返回
 `QueuedOperationReceipt`。用回执中的 `request_id` 调用 `cmo_request_get` 或
 `cmo_request_wait` 取得最终结果；`cmo_request_wait` 自己超时不会取消请求。
 
@@ -341,6 +359,7 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 - [快速上手](docs/quickstart.md)
 - [安装、升级与卸载](docs/installation.md)
 - [各 Agent 框架配置](docs/frameworks/README.md)
+- [0.10.0 实机验证](docs/validation-0.10.0.md)
 - [0.9.0 实机验证](docs/validation-0.9.0.md)
 - [变更记录](CHANGELOG.md)
 - [安全说明](SECURITY.md)
@@ -349,8 +368,8 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 
 ## 项目状态
 
-- 当前版本：[`v0.9.0 Preview`](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.9.0)
-- 已验证环境：Windows；0.9.0 新功能在 CMO Build 1900.27 测试，历史版本也测试过 Build 1868
+- 当前版本：[`v0.10.0 Preview`](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.10.0)
+- 已验证环境：Windows；0.10.0 新功能在 CMO Build 1900.27 测试，历史版本也测试过 Build 1868
 - Python：3.12，由 `uv` 隔离管理
 - 许可证：[MIT](LICENSE)
 

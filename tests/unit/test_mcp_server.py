@@ -1194,6 +1194,11 @@ async def test_server_exposes_local_tools_with_operation_annotations() -> None:
         "cmo_unit_mission_queue_set",
         "cmo_scenario_file_get",
         "cmo_situation_get",
+        "cmo_plan_preview",
+        "cmo_plan_apply",
+        "cmo_mission_execution_get",
+        "cmo_situation_delta",
+        "cmo_watch",
         "cmo_end_capture_ensure",
         "cmo_scenario_context_get",
         "cmo_scenario_end_report_get",
@@ -1270,6 +1275,8 @@ async def test_server_exposes_local_tools_with_operation_annotations() -> None:
         "cmo_mission_delete_confirm",
     }
     mutation_tools = {
+        "cmo_plan_apply",
+        "cmo_watch",
         "cmo_editor_object_delete_confirm",
         "cmo_unit_initial_set",
         "cmo_unit_host",
@@ -1330,6 +1337,8 @@ async def test_server_exposes_local_tools_with_operation_annotations() -> None:
         "cmo_mission_delete_confirm",
     }
     non_idempotent_tools = {
+        "cmo_plan_apply",
+        "cmo_watch",
         "cmo_editor_object_delete_confirm",
         "cmo_mission_flight_waypoint_edit",
         "cmo_zone_add",

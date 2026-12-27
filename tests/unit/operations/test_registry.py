@@ -71,6 +71,8 @@ EXPECTED_NAMES = {
     "unit.mission_queue.get",
     "unit.mission_queue.set",
     "situation.get",
+    "plan.apply",
+    "observation.get",
     "end_capture.ensure",
     "scenario.time_compression.set",
     "side.list",
@@ -149,11 +151,11 @@ def test_operation_kind_values_are_stable() -> None:
 
 
 def test_registry_surface_is_locked(registry: OperationRegistry) -> None:
-    assert len(registry) == 81
+    assert len(registry) == 83
     assert registry.names == EXPECTED_NAMES
-    assert registry.count(target="cmo") == 77
+    assert registry.count(target="cmo") == 79
     assert registry.count(target="local") == 4
-    assert registry.count(expose_mcp=True) == 72
+    assert registry.count(expose_mcp=True) == 74
     assert registry.hidden_names == {
         "bridge.reconcile",
         "unit.delete",
@@ -1696,5 +1698,5 @@ def test_generated_manifest_is_canonical_and_complete() -> None:
         raw, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
     ).encode()
     assert MANIFEST_SHA256 == hashlib.sha256(canonical).hexdigest()
-    assert len(OPERATIONS) == 81
+    assert len(OPERATIONS) == 83
     assert {entry["name"] for entry in OPERATIONS} == EXPECTED_NAMES

@@ -565,6 +565,30 @@ async def test_modal_window_blocks_lua_exchange_before_publication(
 
 
 @pytest.mark.asyncio
+async def test_only_stalled_observation_rechecks_modal_without_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    controller = _FakeUiTimeController(_ui_state(SimulationRunState.RUNNING, TimeRate.X15))
+    application = _BlockingBridgeApplication()
+    manager, _, _ = _manager(tmp_path, monkeypatch, controller=controller, application=application)
+    monkeypatch.setattr("cmo_agent_bridge.mcp_runtime._OBSERVATION_RECHECK_SECONDS", 0.03)
+    reading = asyncio.create_task(manager.execute("observation.get", {}))
+    await asyncio.wait_for(application.started.wait(), timeout=2)
+    controller.get_state_error = BridgeError(
+        ErrorCode.STATE_CONFLICT, "popup", {"helper_code": "MODAL_WINDOW"}
+    )
+    response = await asyncio.wait_for(reading, timeout=2)
+    assert not response.ok and response.error is not None
+    assert response.error["code"] == ErrorCode.SCENARIO_NOT_ADVANCING.value
+    assert (
+        cast(dict[str, JsonValue], response.error["details"])["observed_state"] == "unknown_modal"
+    )
+    assert controller.calls == [("get_state", None), ("get_state", None)]
+    assert not application.calls
+
+
+@pytest.mark.asyncio
 async def test_cmo_exchange_holds_ui_time_gate_until_response_finishes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

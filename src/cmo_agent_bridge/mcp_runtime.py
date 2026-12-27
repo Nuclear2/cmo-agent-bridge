@@ -87,6 +87,7 @@ _ERROR_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(
 RuntimeState = Literal["ready", "unconfigured", "not_prepared", "error"]
 _T = TypeVar("_T")
 _LOGGER = logging.getLogger(__name__)
+_OBSERVATION_RECHECK_SECONDS = 5.0
 _TERMINAL_QUEUE_STATES = frozenset(
     {
         OperationQueueState.COMPLETED,
@@ -301,7 +302,7 @@ def new_ui_coordination_lock(runtime: ApplicationRuntime) -> RootLock:
     )
 
 
-def _bridge_error_from_outcome(outcome: InvocationOutcome, *, operation: str) -> BridgeError:
+def bridge_error_from_outcome(outcome: InvocationOutcome, *, operation: str) -> BridgeError:
     error = outcome.error or {}
     raw_code = error.get("code")
     try:
@@ -683,8 +684,36 @@ class McpRuntimeManager:
         async with self._ui_gate:
             async with self._new_ui_lock(runtime):
                 await self._raise_if_cmo_is_paused(operation)
+                if operation == "observation.get":
+                    return await self._observe_while_running(action)
                 return await action()
         raise RuntimeError("UI coordination lock unexpectedly suppressed CMO exchange")
+
+    async def _observe_while_running(self, action: Callable[[], Awaitable[_T]]) -> _T:
+        # A message or Scenario End can stop callbacks *after* the preflight.
+        # Only probe a slow, read-only observation, under the existing UI gate.
+        # Never publish a second request, or abandon an in-flight mutation.
+        pending = asyncio.ensure_future(action())
+        try:
+            done, _ = await asyncio.wait({pending}, timeout=_OBSERVATION_RECHECK_SECONDS)
+            if not done:
+                try:
+                    await self._raise_if_cmo_is_paused("observation.get")
+                except BridgeError as error:
+                    if not pending.done():
+                        raise BridgeError(
+                            error.code,
+                            "CMO stopped while awaiting a read-only observation; not retried",
+                            {
+                                **error.details,
+                                "next_step": "Check end report, clock and messages before resuming.",
+                            },
+                        ) from error
+            return await pending
+        finally:
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
     async def _raise_if_cmo_is_paused(self, operation: str) -> None:
         try:
@@ -1620,7 +1649,7 @@ class McpRuntimeManager:
             {"accept_lineage_id": accept_lineage_id},
         )
         if not outcome.ok:
-            raise _bridge_error_from_outcome(outcome, operation="bridge.status")
+            raise bridge_error_from_outcome(outcome, operation="bridge.status")
         try:
             status = BridgeStatusResult.model_validate(outcome.result)
         except ValidationError as error:

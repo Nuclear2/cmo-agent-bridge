@@ -218,6 +218,11 @@ author or umpire interventions.
 
 ## Control batches and stop safely
 
+For several **new** linked missions, prefer [one mission plan](mission-workflows.md) over
+a chain of dependent creates. Preview and inspect it first. Count the entire plan as one
+request and make it its own checkpoint. A completed plan can still be partial. Never replay
+it to repair a failed step. For edits and unrelated orders use individual tools.
+
 Use this sequence for every multi-unit or multi-mission write:
 
 1. Submit at most eight independent mutations, checking each MCP result before continuing. Accept
@@ -246,6 +251,13 @@ a mutation tool. Then pause CMO if UI control is available, list the queue, and 
 still reported as `queued`. An `active` request may already be in CMO's inbox: record its UUID and
 state, but never claim it was cancelled or neutralized by pause, timeout, MCP shutdown, or task
 termination.
+
+## Verify progress during play
+
+Use `cmo_mission_execution_get` for actual activity. Before an action or compression change,
+take a `cmo_situation_delta` checkpoint. Compare again or use `cmo_watch` with event conditions
+and a time budget. Keep its native log cursor separate. Reassess on return; avoid unbounded
+polling or waiting for an exact second. See [scope and examples](mission-workflows.md).
 
 ## Build and activate a mission
 

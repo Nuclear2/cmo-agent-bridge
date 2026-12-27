@@ -50,6 +50,9 @@ def dispatcher_template_bytes() -> bytes:
     # Render one self-contained file for retail Lua. Include all source fragments
     # in the identity so a local helper update also forces a fresh prepare.
     template = template.replace(b"@@PLANNING@@", assets.joinpath("planning.lua.tmpl").read_bytes())
+    template = template.replace(
+        b"@@WORKFLOWS@@", assets.joinpath("workflows.lua.tmpl").read_bytes()
+    )
     return template.replace(b"@@WRITE_SELECTORS@@", _write_selectors())
 
 

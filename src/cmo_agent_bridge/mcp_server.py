@@ -24,6 +24,17 @@ from cmo_agent_bridge.application.queue_models import (
     QueuedOperationStatus,
 )
 from cmo_agent_bridge.errors import BridgeError
+from cmo_agent_bridge.mission_control import (
+    ExecutionReport,
+    Observations,
+    PlanPreview,
+    SituationDelta,
+    execution_report,
+    preview_plan,
+)
+from cmo_agent_bridge.operations.observations import ObservationArgs, ObservationResult
+from cmo_agent_bridge.operations.observations import WorkflowId as Id
+from cmo_agent_bridge.watch import WatchCondition, WatchResult, watch
 from cmo_agent_bridge.operations import planning
 from cmo_agent_bridge.message_log import (
     MessageLogReadResult,
@@ -31,6 +42,7 @@ from cmo_agent_bridge.message_log import (
     MessageLogStatusResult,
 )
 from cmo_agent_bridge.mcp_runtime import (
+    bridge_error_from_outcome,
     McpBridgeDiagnostic,
     McpBridgePrepareResult,
     McpSimulationPulseResult,
@@ -76,6 +88,8 @@ from cmo_agent_bridge.operations.models import (
     NuclearUseUpdateValue,
     OrderedReferencePointGuidList,
     PagedResult,
+    PlanApplyArgs,
+    PlanMission,
     ReferencePointResult,
     ReferencePointAnchorType,
     ReferencePointBearingType,
@@ -794,6 +808,192 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
             "Requires advancing time; use cmo_scenario_file_get for a saved opening position."
         ),
         annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    observations = Observations()
+
+    def plan_arguments(
+        side_guid: str,
+        missions: list[PlanMission],
+        scenario_guid: str | None,
+        allow_reassignment: bool,
+    ) -> PlanApplyArgs:
+        try:
+            return PlanApplyArgs(
+                side_guid=side_guid,
+                missions=missions,
+                scenario_guid=scenario_guid,
+                allow_reassignment=allow_reassignment,
+            )
+        except ValidationError as exc:
+            raise ToolError(str(exc)) from exc
+
+    async def plan_preview(
+        side_guid: Id,
+        missions: Annotated[list[PlanMission], Field(min_length=1, max_length=8)],
+        scenario_guid: Id | None = None,
+        allow_reassignment: bool = False,
+    ) -> PlanPreview:
+        return preview_plan(plan_arguments(side_guid, missions, scenario_guid, allow_reassignment))
+
+    server.add_tool(
+        plan_preview,
+        name="cmo_plan_preview",
+        title="Preview a mission batch offline",
+        description=(
+            "Check the exact cmo_plan_apply input without touching CMO or the queue. Show aliases, "
+            "generated point names, flight thresholds and activation requests. Does not verify "
+            "live IDs, readiness, ownership or game acceptance. Max 48 units and 48 new points."
+        ),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def plan_apply(
+        side_guid: Id,
+        missions: Annotated[list[PlanMission], Field(min_length=1, max_length=8)],
+        scenario_guid: Annotated[
+            Id | None,
+            Field(description="Live scenario GUID; supply when applying a saved-file plan."),
+        ] = None,
+        allow_reassignment: Annotated[
+            bool,
+            Field(description="Explicitly permit moving currently assigned units off their tasks."),
+        ] = False,
+    ) -> QueuedOperationReceipt:
+        args = plan_arguments(side_guid, missions, scenario_guid, allow_reassignment)
+        return await _submit(application, "plan.apply", args.model_dump(mode="json"))
+
+    server.add_tool(
+        plan_apply,
+        name="cmo_plan_apply",
+        title="Queue one player-side mission batch",
+        description=_queued_mutation_description(
+            "Create 1-8 NEW patrol/support/strike/ferry missions together in one Lua poll. "
+            "Max 48 assigned unit GUIDs and 48 new points TOTAL. Configure while inactive, "
+            "resolve after aliases, verify assignments and optional flight generation before "
+            "requested activation. Not atomic. Inspect operation.result.verified, missions, "
+            "stopped_at and detail even on completed. Never resend a partial batch. "
+            "Check actual execution separately with cmo_mission_execution_get."
+        ),
+        annotations=_create_annotations(),
+        structured_output=True,
+    )
+
+    async def read_sample(scope: ObservationArgs) -> ObservationResult:
+        outcome = await application.execute("observation.get", scope.model_dump(mode="json"))
+        if not outcome.ok:
+            raise bridge_error_from_outcome(outcome, operation="observation.get")
+        try:
+            return ObservationResult.model_validate(outcome.result)
+        except ValidationError as exc:
+            raise _protocol_tool_error("observation.get") from exc
+
+    async def mission_execution_get(
+        mission_guid: Id,
+        unit_offset: Annotated[int, Field(ge=0)] = 0,
+        unit_limit: Annotated[int, Field(ge=1, le=32)] = 32,
+    ) -> ExecutionReport:
+        try:
+            sample = await read_sample(
+                ObservationArgs(
+                    mission_guids=[mission_guid],
+                    include_contacts=False,
+                    unit_offset=unit_offset,
+                    unit_limit=unit_limit,
+                )
+            )
+            return execution_report(sample, mission_guid)
+        except BridgeError as exc:
+            raise _bridge_tool_error(exc) from exc
+
+    server.add_tool(
+        mission_execution_get,
+        name="cmo_mission_execution_get",
+        title="Compare a player's mission settings with execution",
+        description=(
+            "One live poll: mission and assigned unit status, flight count, readiness, "
+            "operating members and area presence vs requested on_station. Counts cover this "
+            "page only. Follow next_unit_offset. Area presence is not proof of being on duty; "
+            "null is unknown. No auto-launch or pause."
+        ),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def situation_delta(
+        cursor: str | None = None,
+        mission_guids: Annotated[list[Id] | None, Field(max_length=8)] = None,
+        unit_guids: Annotated[list[Id] | None, Field(max_length=32)] = None,
+        limit: Annotated[int, Field(ge=1, le=300)] = 100,
+    ) -> SituationDelta:
+        try:
+            scope, prior = observations.resolve(cursor, mission_guids, unit_guids)
+            return observations.record(scope, prior, await read_sample(scope), limit=limit)
+        except BridgeError as exc:
+            raise _bridge_tool_error(exc) from exc
+
+    server.add_tool(
+        situation_delta,
+        name="cmo_situation_delta",
+        title="Compare two player-side checkpoints",
+        description=(
+            "First call starts a live baseline. Reuse its cursor with unchanged or omitted filters. "
+            "Default: player contacts, score and mission list. Supply mission_guids for mission "
+            "progress and assigned units, unit_guids for specific own units (32 deep reads total). "
+            "Retains last 32 checkpoints per MCP server. Check truncated/unavailable before "
+            "reasoning. A lost contact is not a kill. No continuous recording."
+        ),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def watch_conditions(
+        conditions: Annotated[list[WatchCondition], Field(min_length=1, max_length=16)],
+        cursor: str | None = None,
+        mission_guids: Annotated[list[Id] | None, Field(max_length=8)] = None,
+        unit_guids: Annotated[list[Id] | None, Field(max_length=32)] = None,
+        message_cursor: Annotated[
+            str | None,
+            Field(description="Native cmo_message_log_read cursor. Defaults to new messages only."),
+        ] = None,
+        max_simulation_seconds: Annotated[int, Field(ge=1, le=86400)] = 1800,
+        timeout_seconds: Annotated[float, Field(ge=1, le=90)] = 20,
+        poll_interval_seconds: Annotated[float, Field(ge=0.25, le=30)] = 1.0,
+        pause_on_match: bool = False,
+    ) -> WatchResult:
+        try:
+            return await watch(
+                application,
+                observations,
+                read_sample,
+                conditions=conditions,
+                cursor=cursor,
+                mission_guids=mission_guids,
+                unit_guids=unit_guids,
+                message_cursor=message_cursor,
+                max_simulation_seconds=max_simulation_seconds,
+                timeout_seconds=timeout_seconds,
+                poll_interval_seconds=poll_interval_seconds,
+                pause_on_match=pause_on_match,
+            )
+        except BridgeError as exc:
+            raise _bridge_tool_error(exc) from exc
+
+    server.add_tool(
+        watch_conditions,
+        name="cmo_watch",
+        title="Watch for player-visible changes in a running scenario",
+        description=(
+            "Bounded, sampled OR watch. Use cmo_situation_delta.cursor or start a new baseline; "
+            "specify own units or missions for unit events. Uses separate native log cursor for "
+            "scenario_message (all new player/unscoped messages or contains text). Stops on "
+            "pause, modal, end report, wall or simulation limit. May overshoot or miss transients. "
+            "Never resumes or changes speed. Only pause_on_match=true requests pause after an "
+            "observed match; check pause_verified. No background worker after return."
+        ),
+        annotations=_non_idempotent_mutation_annotations(),
         structured_output=True,
     )
 

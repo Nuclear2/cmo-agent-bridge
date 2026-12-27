@@ -4,7 +4,7 @@ Use this reference when the plugin or Skill is installed but the MCP tools are a
 `cmo_bridge_diagnose` reports incomplete setup, `cmo_bridge_status` times out, or either bridge event
 must be mounted or repaired.
 
-`v0.9.0` is a Preview GitHub pre-release. Start with a saved scenario copy and do not assume
+`v0.10.0` is a Preview GitHub pre-release. Start with a saved scenario copy and do not assume
 compatibility with an unverified CMO build.
 
 ## Identify the failed layer
@@ -111,7 +111,7 @@ permissions block the command.
 Get-Command uv, uvx
 uv --version
 
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.9.0/cmo_agent_bridge-0.9.0-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.0/cmo_agent_bridge-0.10.0-py3-none-any.whl"
 uvx --python 3.12 --from $wheel cmo-bridge version
 ```
 

@@ -2,6 +2,27 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## [0.10.0] - 2026-12-27 (Preview)
+
+新增 5 个 MCP 工具，把任务批量创建、执行检查和有时限的观察放在同一版。
+[Steam Build 1900.27 实机验证和限制](docs/validation-0.10.0.md)
+
+### Added
+
+- `cmo_plan_preview` 离线校验草案；`cmo_plan_apply` 一次提交最多 8 支新任务。支持自动创建参考点、
+  本地别名、前置任务、编队与分配、可选起飞时间或 TOT、最后统一请求激活。按步骤返回实际 GUID 和结果；
+  **不保证回滚**，部分成功时应按回读结果修正。
+- `cmo_mission_execution_get` 比较任务设置与实际执行。分别报告编队、成员、出动和区内活动，
+  标示数据不完整、未知和区域估计。
+- `cmo_situation_delta` 以同局、同阵营和同一观察范围的游标比较接触、任务、单位和得分。
+- `cmo_watch` 在一次调用内按条件采样，兼读原生日志和终局报告。遇暂停或模态窗口返回原因；
+  只有显式请求时才在匹配后尝试暂停。
+
+### Changed
+
+- Skill 补充按任务规划、观察和处理部分成功的流程。沿用现有轮询与终局事件，升级后需准备匹配版本的运行时。
+- 仅对长时间未完成的只读观察补查一次暂停或弹窗，不重发原命令。
+
 ## [0.9.0] - 2026-12-27 (Preview)
 
 新增 21 个 MCP 工具。Steam Build 1900.27 实机结果、计分差异和未验证范围见
@@ -605,6 +626,7 @@ CMO Build 1868 下 Mission Size、响应导出锚点和 WeaponAllocation 返回�
 - 自动多任务分配队列、生成后航路点编辑、operation planner 全字段和完整 zone object 编辑尚未覆盖。
 - 已验证 CMO Build 1868；其他 build 需要重新进行兼容性验证。
 
+[0.10.0]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.10.0
 [0.9.0]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.9.0
 [0.8.0]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.8.0
 [0.7.3]: https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.7.3

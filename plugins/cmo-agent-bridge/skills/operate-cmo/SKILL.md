@@ -38,6 +38,8 @@ client startup, fully restart the Agent client and open a new task. By contrast,
 Read only the relevant guide, before doing that work:
 
 - [Live operations](references/live-operations.md): orders, contacts, missions, logistics and execution.
+- [Mission batches and monitoring](references/mission-workflows.md): create linked missions, check
+  real execution, compare checkpoints or wait for an event.
 - [Operational planning](references/operational-planning.md): complex commitments, multiple phases,
   unclear objectives, decision matrices and alternatives.
 - [Scenario authoring](references/scenario-authoring.md): editing, playtesting, events, scoring and Lua review.
@@ -84,6 +86,9 @@ Read only the relevant guide, before doing that work:
   restrictions, then activate. Mission dependencies and a unit's ordered mission list are separate
   from the bridge queue. Use [the planning tools](references/tool-catalog.md#operation-planner-and-flight-tools)
   for clocks, prerequisites and generated flights.
+- For linked new missions, use `cmo_plan_preview` offline, then `cmo_plan_apply` once after
+  authority and live identity checks. Reuse local aliases inside the plan. The batch is one
+  queue item, not a transaction. If partial, inspect `stopped_at` and existing IDs; never replay.
 - List flights before generation. CMO can discard existing courses even when creating none.
   Edit individual waypoints in place. Never supply `replace_flight_guids` without explicit
   authorization to replace the entire current list. Inspect removed IDs as well as new ones.
@@ -114,6 +119,16 @@ Read only the relevant guide, before doing that work:
    no new flight, an unverified field or an accepted order whose simulated effect is still pending.
    Stop dependent work on uncertainty. On time-control failure respect a verified safety pause;
    otherwise make at most one needed state check. Never toggle blindly.
+
+## Observe execution
+
+- Check a mission with `cmo_mission_execution_get`: assigned, operating and inside the area
+  are different. Prefer `progress` over raw assignment entries, which can include groups.
+- Before an order or advancing time, establish a focused `cmo_situation_delta` baseline.
+  Reuse its cursor to see changes, or pass it to `cmo_watch` for a bounded wait during play.
+  Use a separate native message cursor. Read `reason`, `messages` and coverage even on pause.
+  Default to no automatic pause. Watches can overshoot or miss brief events. A lost contact
+  does not establish a kill. See [examples and limits](references/mission-workflows.md).
 
 ## Finish
 

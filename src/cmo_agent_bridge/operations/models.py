@@ -19,6 +19,11 @@ from pydantic import (
 )
 from typing_extensions import Self
 
+from cmo_agent_bridge.operations.observations import (
+    ObservationArgs as ObservationArgs,
+    WorkflowId as PlanId,
+    ObservationResult as ObservationResult,
+)
 from cmo_agent_bridge.operations.planning import (
     MissionPlannerSetArgs as MissionPlannerSetArgs,
     OperationGetArgs as OperationGetArgs,
@@ -3305,6 +3310,169 @@ ResultT = TypeVar("ResultT")
 class PagedResult(StrictModel, Generic[ResultT]):
     items: list[ResultT]
     next_cursor: str | None
+
+
+class PlanSchedule(StrictModel):
+    mode: Literal["takeoff", "tot"]
+    at: str = Field(
+        pattern=r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}$",
+        description="CMO date and time: YYYY/MM/DD HH:MM:SS. Create only, never rebuild.",
+    )
+
+    @field_validator("at")
+    @classmethod
+    def valid_datetime(cls, value: str) -> str:
+        datetime.strptime(value, "%Y/%m/%d %H:%M:%S")
+        return value
+
+
+class PlanMission(StrictModel):
+    id: PlanId = Field(description="Unique local alias for this new mission in this plan.")
+    name: PlanId | None = Field(default=None, description="New CMO name; defaults to id.")
+    type: Literal["patrol", "support", "strike", "ferry"]
+    subtype: PatrolType | StrikeType | None = Field(
+        default=None,
+        description="Patrol: asw/naval/aaw/land/mixed/sead/sea. Strike: air/land/sea/sub.",
+    )
+    area: list[Annotated[list[float], Field(min_length=2, max_length=2)]] = Field(
+        default_factory=list[list[float]],
+        max_length=24,
+        description="Ordered [latitude, longitude] pairs. Creates named reference points. "
+        "Patrol: 3+ vertices, support: 2+ points. Or supply reference_point_guids.",
+    )
+    reference_point_guids: list[PlanId] = Field(default_factory=list, max_length=24)
+    target_guids: list[PlanId] = Field(
+        default_factory=list, max_length=24, description="Strike only: player contact GUIDs."
+    )
+    destination_guid: PlanId | None = Field(default=None, description="Ferry only: own base GUID.")
+    assigned_units: list[PlanId] = Field(
+        default_factory=list, max_length=48, description="Own unit GUIDs, not names or DBIDs."
+    )
+    flight_size: MissionFlightSizeUpdateValue = None
+    use_flight_size: MissionUseFlightSizeUpdateValue = None
+    minimum_aircraft_required: MissionMinimumFlightQuantityUpdateValue = None
+    on_station: MissionOnStationUpdateValue = None
+    one_third_rule: bool | None = None
+    after: list[PlanId] = Field(
+        default_factory=list,
+        max_length=7,
+        description="Local aliases of missions that must all complete first (CMO prerequisites).",
+    )
+    flight_plan: PlanSchedule | None = Field(
+        default=None,
+        description="Optional flight generation after assignments; not needed for routine patrol.",
+    )
+    active: bool = Field(
+        default=False,
+        description="Activate only after the whole batch has been built and checked.",
+    )
+
+    @model_validator(mode="after")
+    def validate_details(self) -> Self:
+        for key, values in (
+            ("assigned_units", self.assigned_units),
+            ("after", self.after),
+            ("target_guids", self.target_guids),
+            ("reference_point_guids", self.reference_point_guids),
+        ):
+            _require_unique([v.casefold() for v in values], key)
+        for lat, lon in self.area:
+            if not -90 <= lat <= 90 or not -180 <= lon <= 180:
+                raise ValueError("area expects [latitude, longitude] in degrees")
+        if len({tuple(p) for p in self.area}) != len(self.area):
+            raise ValueError("Do not repeat a vertex, including the first point at the end")
+        if self.type in {"patrol", "support"}:
+            if bool(self.area) == bool(self.reference_point_guids):
+                raise ValueError("Provide either area or reference_point_guids")
+            if len(self.area or self.reference_point_guids) < (3 if self.type == "patrol" else 2):
+                raise ValueError("Patrol needs at least three points; support needs two")
+        elif (
+            self.area
+            or self.reference_point_guids
+            or self.on_station is not None
+            or self.one_third_rule is not None
+        ):
+            raise ValueError("Only patrol and support take areas, on_station or one_third_rule")
+        if self.type == "patrol":
+            PatrolMissionDetails.model_validate(
+                {
+                    "mission_class": "patrol",
+                    "patrol_type": self.subtype,
+                    "reference_point_guids": self.reference_point_guids or self.new_point_names(),
+                }
+            )
+        elif self.type == "strike":
+            StrikeMissionDetails.model_validate(
+                {
+                    "mission_class": "strike",
+                    "strike_type": self.subtype,
+                    "target_guids": self.target_guids,
+                }
+            )
+        elif self.subtype is not None:
+            raise ValueError("Only patrol and strike take a subtype")
+        if self.target_guids and self.type != "strike":
+            raise ValueError("Only strike takes target_guids")
+        if bool(self.destination_guid) != (self.type == "ferry"):
+            raise ValueError("Only ferry requires destination_guid")
+        if self.flight_plan and not self.assigned_units:
+            raise ValueError("Generating flights requires assigned_units")
+        if self.use_flight_size and self.flight_size and (self.on_station or 0) % self.flight_size:
+            raise ValueError("Fixed-size on_station must be a multiple of flight_size")
+        return self
+
+    def new_point_names(self) -> list[str]:
+        return [f"{self.name or self.id}-RP-{i + 1}" for i in range(len(self.area))]
+
+
+class PlanApplyArgs(StrictModel):
+    side_guid: PlanId
+    scenario_guid: PlanId | None = None
+    allow_reassignment: bool = False
+    missions: list[PlanMission] = Field(min_length=1, max_length=8)
+
+    @model_validator(mode="after")
+    def validate_plan(self) -> Self:
+        aliases = {m.id: m.after for m in self.missions}
+        if len({a.id.casefold() for a in self.missions}) != len(self.missions):
+            raise ValueError("Use unique mission aliases")
+        _require_unique([(m.name or m.id).casefold() for m in self.missions], "mission names")
+        unit_ids = [u.casefold() for m in self.missions for u in m.assigned_units]
+        _require_unique(unit_ids, "assigned_units across missions")
+        if len(unit_ids) > 48 or sum(len(m.area) for m in self.missions) > 48:
+            raise ValueError("Split plans exceeding 48 units or 48 new points")
+        pending = dict(aliases)
+        while pending:
+            ready = [key for key, deps in pending.items() if not any(k in pending for k in deps)]
+            if not ready:
+                raise ValueError("Circular mission prerequisites")
+            for key in ready:
+                if any(parent not in aliases for parent in pending.pop(key)):
+                    raise ValueError(f"Unknown local mission alias in {key}.after")
+        return self
+
+
+class AppliedMission(StrictModel):
+    id: str
+    name: str
+    mission_guid: str | None
+    reference_point_guids: list[str]
+    assigned_units: list[str]
+    after_mission_guids: list[str]
+    active: bool | None
+    flight_status: Literal["verified", "no_new_flights", "flights_removed"] | None
+    created_flight_guids: list[str]
+    takeoff_time: str | None
+    time_on_target: str | None
+    stage: str
+
+
+class PlanApplyResult(StrictModel):
+    status: Literal["applied", "partial"]
+    verified: bool
+    missions: list[AppliedMission]
+    stopped_at: str | None
+    detail: str
 
 
 class SituationArgs(StrictModel):

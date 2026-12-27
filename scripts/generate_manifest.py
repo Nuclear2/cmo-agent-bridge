@@ -96,6 +96,20 @@ VALID_ARGUMENTS: dict[str, dict[str, object]] = {
     "bridge.reconcile": {},
     "scenario.get": {},
     "situation.get": {},
+    "observation.get": {"mission_guids": ["M-1"], "unit_guids": ["UNIT-1"]},
+    "plan.apply": {
+        "side_guid": "SIDE-1",
+        "missions": [
+            {"id": "A", "type": "support", "area": [[1, 2], [2, 3]]},
+            {
+                "id": "B",
+                "type": "patrol",
+                "subtype": "aaw",
+                "after": ["A"],
+                "reference_point_guids": ["RP-1", "RP-2", "RP-3"],
+            },
+        ],
+    },
     "end_capture.ensure": {},
     "operation.get": {"side_guid": "SIDE-1"},
     "operation.set": {"side_guid": "SIDE-1", "h_hour": "2026/05/22 18:00:00"},
@@ -1446,7 +1460,7 @@ def _validate_surface(entries: list[dict[str, object]]) -> None:
         "local": sum(entry["target"] == "local" for entry in entries),
         "mcp": sum(entry["expose_mcp"] is True for entry in entries),
     }
-    expected = {"entries": 81, "cmo": 77, "local": 4, "mcp": 72}
+    expected = {"entries": 83, "cmo": 79, "local": 4, "mcp": 74}
     if actual != expected:
         raise ValueError(f"operation surface mismatch: expected {expected}, got {actual}")
     hidden = {str(entry["name"]) for entry in entries if entry["expose_mcp"] is False}

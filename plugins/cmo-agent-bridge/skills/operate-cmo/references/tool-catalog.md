@@ -9,6 +9,7 @@ argument types.
 - [Status labels](#status-labels)
 - [Selection and result conventions](#selection-and-result-conventions)
 - [Opening and live snapshots](#opening-and-live-snapshots)
+- [Mission batches and monitoring](#mission-batches-and-monitoring)
 - [Durable queue tools](#durable-queue-tools)
 - [Current read and control tools](#current-read-and-control-tools)
 - [Operation planner and flight tools](#operation-planner-and-flight-tools)
@@ -83,6 +84,18 @@ time is needed. The file records one selected player, not necessarily the live o
 - A draft based on `source=saved_file` cannot establish current readiness, contacts or
   unsaved edits. Before applying it, bind the live run and compare side, objects, ordered
   geometry and current assignments. Do not switch to a different file on a mismatch.
+
+## Mission batches and monitoring
+
+See [workflow examples](mission-workflows.md). Use these tools for the verified player side.
+
+| Tool | Scope | Key distinction |
+|---|---|---|
+| `cmo_plan_preview` | Offline, no queue | Checks plan structure, aliases and thresholds; no live validation. |
+| `cmo_plan_apply` | One durable mutation | Same input; creates 1–8 new missions. Can stop partway. Check `result.verified` and per-step results. |
+| `cmo_mission_execution_get` | Live read | Page through actual members. Use `progress`, not raw entries which may include a flight and all its aircraft. |
+| `cmo_situation_delta` | Live read | Reuse the in-memory cursor with the same scope. Establish a fresh baseline after a reload or scope change. |
+| `cmo_watch` | Bounded live observation | OR of sampled changes. Only explicit `pause_on_match` requests a pause. Logs and observations use different cursors. |
 
 ## Durable queue tools
 

@@ -315,6 +315,233 @@
       }
     },
     {
+      "caller_arguments": {
+        "mission_guids": [
+          "M-1"
+        ],
+        "unit_guids": [
+          "UNIT-1"
+        ]
+      },
+      "id": "observation.get:valid",
+      "invariant_id": null,
+      "operation": "observation.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "include_contacts": true,
+        "mission_guids": [
+          "M-1"
+        ],
+        "unit_guids": [
+          "UNIT-1"
+        ],
+        "unit_limit": 32,
+        "unit_offset": 0
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "mission_guids": [
+          "M-1"
+        ],
+        "unit_guids": [
+          "UNIT-1"
+        ]
+      },
+      "id": "observation.get:invalid-extra",
+      "invariant_id": null,
+      "operation": "observation.get",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "mission_guids": [
+          "M-1"
+        ],
+        "unit_guids": [
+          "UNIT-1"
+        ]
+      }
+    },
+    {
+      "caller_arguments": {
+        "missions": [
+          {
+            "area": [
+              [
+                1,
+                2
+              ],
+              [
+                2,
+                3
+              ]
+            ],
+            "id": "A",
+            "type": "support"
+          },
+          {
+            "after": [
+              "A"
+            ],
+            "id": "B",
+            "reference_point_guids": [
+              "RP-1",
+              "RP-2",
+              "RP-3"
+            ],
+            "subtype": "aaw",
+            "type": "patrol"
+          }
+        ],
+        "side_guid": "SIDE-1"
+      },
+      "id": "plan.apply:valid",
+      "invariant_id": null,
+      "operation": "plan.apply",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": true,
+      "wire_arguments": {
+        "allow_reassignment": false,
+        "missions": [
+          {
+            "active": false,
+            "after": [],
+            "area": [
+              [
+                1.0,
+                2.0
+              ],
+              [
+                2.0,
+                3.0
+              ]
+            ],
+            "assigned_units": [],
+            "destination_guid": null,
+            "flight_plan": null,
+            "flight_size": null,
+            "id": "A",
+            "minimum_aircraft_required": null,
+            "name": null,
+            "on_station": null,
+            "one_third_rule": null,
+            "reference_point_guids": [],
+            "subtype": null,
+            "target_guids": [],
+            "type": "support",
+            "use_flight_size": null
+          },
+          {
+            "active": false,
+            "after": [
+              "A"
+            ],
+            "area": [],
+            "assigned_units": [],
+            "destination_guid": null,
+            "flight_plan": null,
+            "flight_size": null,
+            "id": "B",
+            "minimum_aircraft_required": null,
+            "name": null,
+            "on_station": null,
+            "one_third_rule": null,
+            "reference_point_guids": [
+              "RP-1",
+              "RP-2",
+              "RP-3"
+            ],
+            "subtype": "aaw",
+            "target_guids": [],
+            "type": "patrol",
+            "use_flight_size": null
+          }
+        ],
+        "scenario_guid": null,
+        "side_guid": "SIDE-1"
+      }
+    },
+    {
+      "caller_arguments": {
+        "__unexpected__": true,
+        "missions": [
+          {
+            "area": [
+              [
+                1,
+                2
+              ],
+              [
+                2,
+                3
+              ]
+            ],
+            "id": "A",
+            "type": "support"
+          },
+          {
+            "after": [
+              "A"
+            ],
+            "id": "B",
+            "reference_point_guids": [
+              "RP-1",
+              "RP-2",
+              "RP-3"
+            ],
+            "subtype": "aaw",
+            "type": "patrol"
+          }
+        ],
+        "side_guid": "SIDE-1"
+      },
+      "id": "plan.apply:invalid-extra",
+      "invariant_id": null,
+      "operation": "plan.apply",
+      "surface": "registry-wire",
+      "trusted_enrichment": {},
+      "valid": false,
+      "wire_arguments": {
+        "__unexpected__": true,
+        "missions": [
+          {
+            "area": [
+              [
+                1,
+                2
+              ],
+              [
+                2,
+                3
+              ]
+            ],
+            "id": "A",
+            "type": "support"
+          },
+          {
+            "after": [
+              "A"
+            ],
+            "id": "B",
+            "reference_point_guids": [
+              "RP-1",
+              "RP-2",
+              "RP-3"
+            ],
+            "subtype": "aaw",
+            "type": "patrol"
+          }
+        ],
+        "side_guid": "SIDE-1"
+      }
+    },
+    {
       "caller_arguments": {},
       "id": "end_capture.ensure:valid",
       "invariant_id": null,
@@ -6540,5 +6767,5 @@
       }
     }
   ],
-  "manifest_sha256": "ac3db47c20e6728cea94a37045e5e97837486760e959865517ea5e4e3f82ebb5"
+  "manifest_sha256": "9cd03d3ac395fc6aac6563eac6fb98fd37a7798aef829ebd3a1e1ed654bd6410"
 }

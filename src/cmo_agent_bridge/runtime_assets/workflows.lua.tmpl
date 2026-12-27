@@ -1,0 +1,381 @@
+-- One player-side batch, one durable request. Keep the existing mutation helpers
+-- responsible for API details; the host validates all immutable plan structure.
+function BRIDGE.register_workflows()
+local function has(v) return v ~= nil and v ~= Json.null end
+local function identity(scenario, lineage)
+    local meta = scenario_result(scenario, lineage)
+    assert(has(meta.player_side_guid), "No active player side")
+    local selector = {side_guid=meta.player_side_guid}
+    local side = resolve_side(selector)
+    assert(object_guid(side) == meta.player_side_guid, "Player side changed")
+    return meta, side, side_api_selector(selector,side)
+end
+
+local function by_guid(items)
+    local result = {}
+    for _, item in ipairs(collect(items)) do
+        local guid = type(item) == "string" and item or object_guid(item)
+        if guid ~= "" then result[guid] = item end
+    end
+    return result
+end
+
+local function point_name(m, n)
+    return text_or(m.name,m.id) .. "-RP-" .. tostring(n)
+end
+
+function BRIDGE.plan_preflight(args, scenario, lineage)
+    local meta, side, selector = identity(scenario, lineage)
+    assert(meta.player_side_guid == args.side_guid, "Plan is not for the current player side")
+    assert(not has(args.scenario_guid) or args.scenario_guid == meta.guid,
+        "Plan is for another scenario")
+    local missions = assert(ScenEdit_GetMissions(selector), "Cannot list existing missions")
+    local own = by_guid(safe_get(side, {"units","Units"}))
+    local points = safe_get(side, {"rps","RPs","referencepoints","ReferencePoints"})
+    local names, rp_names, contacts = {}, {}, nil
+    for _, m in ipairs(collect(missions)) do
+        names[lower_text(object_name(m))] = true
+    end
+    for _, p in ipairs(collect(points)) do
+        rp_names[lower_text(object_name(p))] = true
+    end
+    local specs = collect_ordered(args.missions)
+    local rows, aliases = Json.array(), {}
+    for i, m in ipairs(specs) do
+        local name = text_or(m.name, m.id)
+        assert(not names[lower_text(name)], "Mission already exists: " .. name)
+        names[lower_text(name)] = true
+        for n, _ in ipairs(m.area) do
+            assert(has(points), "Reference point list unavailable")
+            local key = lower_text(point_name(m,n))
+            assert(not rp_names[key], "Reference point already exists: " .. key)
+            rp_names[key] = true
+        end
+        if #m.reference_point_guids > 0 then
+            BRIDGE.require_reference_point_guids(selector,m.reference_point_guids,"plan area")
+        end
+        if has(m.destination_guid) then
+            assert(own[m.destination_guid], "Missing own destination: " .. m.destination_guid)
+        end
+        for _, guid in ipairs(m.target_guids) do
+            contacts = contacts or by_guid(ScenEdit_GetContacts(selector))
+            assert(contacts[guid], "Not a current player contact: " .. guid)
+        end
+        for _, guid in ipairs(m.assigned_units) do
+            assert(own[guid], "Not a current player unit: " .. guid)
+            if not args.allow_reassignment then
+                local unit = read_unit_by_guid(guid, "Plan preflight")
+                local existing = safe_get(unit, {"mission","Mission"})
+                assert(not has(existing) or existing == "",
+                    "Already assigned; inspect before allowing reassignment: " .. guid)
+            end
+        end
+        local row = Json.object({
+            id=m.id, name=name, mission_guid=Json.null, reference_point_guids=Json.array(),
+            assigned_units=Json.array(), after_mission_guids=Json.array(), active=Json.null,
+            flight_status=Json.null, created_flight_guids=Json.array(), takeoff_time=Json.null,
+            time_on_target=Json.null, stage="pending",
+        })
+        rows[i], aliases[m.id] = row, row
+    end
+    return {specs=specs, rows=rows, aliases=aliases, side=side, selector=selector}
+end
+
+function BRIDGE.apply_plan(args, ctx)
+    local result = Json.object({
+        status="applied", verified=true, missions=ctx.rows,
+        stopped_at=Json.null, detail="Readback matched. Use execution overview to check sorties.",
+    })
+    local function step(row, stage)
+        row.stage = stage
+        result.stopped_at = row.id .. ":" .. stage
+    end
+    local function update(row, options)
+        options.side_guid, options.mission_guid = args.side_guid, row.mission_guid
+        local actual = mission_update_result(options, BRIDGE.mission_update_preflight(options))
+        row.active = actual.active
+        assert(actual.mission_guid == row.mission_guid, "Unexpected mission in readback")
+        for k,v in pairs(options) do
+            if k ~= "side_guid" and k ~= "mission_guid" then
+                assert(actual[k] == v, "Unverified mission field: " .. k)
+            end
+        end
+    end
+
+    local function run()
+        -- Materialize all mission IDs while inactive, so forward references work.
+        for i, m in ipairs(ctx.specs) do
+            local row = ctx.rows[i]
+            for _, guid in ipairs(m.reference_point_guids) do
+                table.insert(row.reference_point_guids,guid)
+            end
+            for n, pair in ipairs(m.area) do
+                step(row, "point:" .. n)
+                local added = reference_point_add_result({
+                    side_guid=args.side_guid, name=point_name(m,n),
+                    latitude=pair[1], longitude=pair[2],
+                })
+                table.insert(row.reference_point_guids,added.guid)
+            end
+            step(row,"create")
+            local spec = {
+                name=row.name, category="mission", side_guid=args.side_guid,
+                details={mission_class=m.type, patrol_type=m.subtype, strike_type=m.subtype,
+                    reference_point_guids=row.reference_point_guids, target_guids=m.target_guids,
+                    destination_guid=m.destination_guid},
+            }
+            local created = mission_create_result(spec, BRIDGE.mission_create_preflight(spec))
+            row.mission_guid, row.active = created.mission_guid, created.active
+            row.stage = "created"
+        end
+        for i, m in ipairs(ctx.specs) do
+            local row, options = ctx.rows[i], {}
+            for _, key in ipairs({"flight_size","use_flight_size","minimum_aircraft_required",
+                                 "one_third_rule","on_station"}) do
+                if has(m[key]) then options[key]=m[key] end
+            end
+            if next(options) then
+                step(row,"configure")
+                update(row,options)
+            end
+            if #m.after > 0 then
+                step(row,"prerequisites")
+                local parents = Json.array()
+                for _, alias in ipairs(m.after) do
+                    parents[#parents+1] = ctx.aliases[alias].mission_guid
+                end
+                local set = BRIDGE.planning_edits["mission.planner.set"]({
+                    side_guid=args.side_guid, mission_guid=row.mission_guid,
+                    after_mission_guids=parents, prerequisites_enabled=true,
+                    prerequisites_operator="and",
+                })
+                local link = set()
+                assert(link.verified,link.detail)
+                row.after_mission_guids = parents
+            end
+            for _, guid in ipairs(m.assigned_units) do
+                step(row,"assign:" .. guid)
+                local assigned = unit_assign_mission_result({
+                    unit_guid=guid, mission_guid=row.mission_guid, escort=false,
+                })
+                assert(assigned.unit_guid == guid,"Unit identity mismatch")
+                table.insert(row.assigned_units,guid)
+            end
+            if has(m.flight_plan) then
+                step(row,"flight_plan")
+                local at = m.flight_plan.at
+                local spec = {side_guid=args.side_guid, mission_guid=row.mission_guid}
+                if m.flight_plan.mode == "tot" then
+                    spec.date_on_target, spec.time_on_target = at:sub(1,10), at:sub(12)
+                else
+                    spec.takeoff_date, spec.takeoff_time = at:sub(1,10), at:sub(12)
+                end
+                local plan = mission_flight_plan_create_result(
+                    BRIDGE.mission_flight_plan_create_preflight(spec))
+                row.flight_status, row.created_flight_guids = plan.status, plan.created_flight_guids
+                row.takeoff_time, row.time_on_target = plan.takeoff_time, plan.time_on_target
+                assert(plan.verified,plan.detail)
+            end
+            row.stage = "configured"
+        end
+        -- Never activate a half-built package. A failed activation is not an undo.
+        for i, m in ipairs(ctx.specs) do
+            local row = ctx.rows[i]
+            if m.active then
+                step(row,"activate")
+                update(row,{active=true})
+            end
+            row.stage = "verified"
+        end
+        result.stopped_at = Json.null
+    end
+    local ok, message = pcall(run)
+    if not ok then
+        result.verified, result.status = false, "partial"
+        result.detail = "Stopped; last step may have had effects. Inspect before retry: "
+            .. text_or(message,"unknown error")
+    end
+    return result
+end
+
+-- Observe only the player side, and deep-read only selected units or mission members.
+local function area_of(side, guids)
+    if not has(guids) or #guids < 3 then return Json.null end
+    local rps = by_guid(safe_get(side,{"rps","RPs","referencepoints","ReferencePoints"}))
+    local coordinates = Json.array()
+    for _, guid in ipairs(guids) do
+        local point = rps[guid]
+        local lat = nullable_number(safe_get(point,{"latitude","Latitude"}))
+        local lon = nullable_number(safe_get(point,{"longitude","Longitude"}))
+        if not has(lat) or not has(lon) then return Json.null end
+        coordinates[#coordinates+1] = Json.array({lat,lon})
+    end
+    return coordinates
+end
+
+local function mission_summary(mission, side, detailed)
+    local assigned = safe_get(mission, {"unitlist","UnitList"})
+    local ids = has(assigned) and collect_identifiers(assigned) or nil
+    local row = Json.object({
+        guid=object_guid(mission), name=object_name(mission),
+        mission_class=mission_class_values(mission),
+        active=nullable_boolean(safe_get(mission,{"isactive","isActive","IsActive"})),
+        assignment_entries=ids and #ids or Json.null,
+    })
+    if detailed then
+        local m = mission_full_result(mission, side)
+        -- UnitList is a set. CMO can enumerate it differently between otherwise equal polls.
+        if ids then table.sort(ids) end
+        row.assigned_unit_guids = ids or Json.null
+        row.flight_size, row.use_flight_size = m.flight_size, m.use_flight_size
+        row.minimum_aircraft_required, row.on_station = m.minimum_aircraft_required, m.on_station
+        local flights = safe_get(mission,{"flightlist","FlightList","flightList","flights","Flights"})
+        row.flight_count = has(flights) and collection_count(flights) or Json.null
+        row.takeoff_time = nullable_text(safe_get(mission,{"TakeOffTime","takeOffTime","takeofftime","TakeoffTime"}))
+        row.time_on_target = nullable_text(safe_get(mission,
+            {"TimeOnTargetStation","timeOnTargetStation","timeontargetstation","TimeOnTarget"}))
+        row.area = area_of(side,m.reference_point_guids)
+        return row, m.reference_point_guids
+    end
+    return row
+end
+
+local function unit_summary(guid, areas)
+    local unit = read_unit_by_guid(guid,"Observation")
+    assert(object_guid(unit)==guid,"Unit identity changed")
+    local mission = UnitRead.exact_get(unit,"mission")
+    local mission_guid = nullable_text(safe_get(mission,{"guid","Guid","GUID"}))
+    local damage = unit_damage_result(unit)
+    if not has(damage) then damage = {} end
+    local inside = Json.null
+    local area = areas[mission_guid]
+    if has(area) and #area >= 3 then
+        local ok, answer = pcall(function() return unit:inArea(area) end)
+        if ok and type(answer) == "boolean" then inside = answer end
+    end
+    return Json.object({
+        guid=guid, name=object_name(unit), type=text_or(UnitRead.exact_get(unit,"type"),""),
+        mission_guid=mission_guid, group_guid=normalized_object_reference(UnitRead.exact_get(unit,"group")),
+        operating=nullable_boolean(safe_get(unit,{"isOperating","isoperating"})),
+        condition=nullable_text(safe_get(unit,{"condition"})),
+        unit_state=nullable_text(safe_get(unit,{"unitstate"})),
+        weapon_state=nullable_text(safe_get(unit,{"weaponstate"})),
+        fuel_state=nullable_text(safe_get(unit,{"fuelstate"})),
+        latitude=nullable_number(safe_get(unit,{"latitude"})),
+        longitude=nullable_number(safe_get(unit,{"longitude"})),
+        ready_seconds=nullable_number(safe_get(unit,{"readytime_v"})),
+        damage_points=damage.dp or Json.null, damage_percent=damage.dp_percent_now or Json.null,
+        fires=damage.fires or Json.null, flood=damage.flood or Json.null, in_area=inside,
+    })
+end
+
+function BRIDGE.observe(args, scenario, lineage, run_id)
+    local meta, side, selector = identity(scenario,lineage)
+    local result = Json.object({
+        scenario_guid=meta.guid, run_id=run_id, side_guid=meta.player_side_guid,
+        activation_id=CMO_AGENT_BRIDGE_END_BINDING.activation_id,
+        side_name=object_name(side), time_seconds=meta.current_time_seconds,
+        score=Json.null, contacts=Json.array(), missions=Json.array(), units=Json.array(),
+        missing_mission_guids=Json.array(), missing_unit_guids=Json.array(),
+        truncated=Json.array(), unavailable=Json.array(), unit_count=0, next_unit_offset=Json.null,
+    })
+    local function mark(list,section)
+        for _, name in ipairs(list) do if name == section then return end end
+        list[#list+1] = section
+    end
+    -- scenario_result uses zero as its legacy fallback. An unknown clock cannot
+    -- serve as a trustworthy watch deadline.
+    if meta.current_time_seconds == 0 then
+        local ok, value = pcall(ScenEdit_CurrentTime)
+        if not ok or not tonumber(value) then
+            result.time_seconds = Json.null
+            mark(result.unavailable,"time")
+        end
+    end
+    local scored, score = pcall(ScenEdit_GetScore,selector)
+    if scored and tonumber(score) then result.score = integer_or(score,0)
+    else mark(result.unavailable,"score") end
+    local requested, areas = {}, {}
+    for _, guid in ipairs(args.unit_guids) do requested[guid] = true end
+    local function budget(section, maximum)
+        local used = 0
+        return function(row)
+            used = used + #Json.encode(row)+1
+            if used > maximum then mark(result.truncated,section); return false end
+            table.insert(result[section],row)
+            return true
+        end
+    end
+
+    local append_mission = budget("missions",args.include_contacts and 14000 or 28000)
+    if #args.mission_guids > 0 then
+        for _, guid in ipairs(args.mission_guids) do
+            local ok, row, points = pcall(function()
+                local mission = BRIDGE.require_side_mission_guid(selector,guid,"observation")
+                return mission_summary(mission,side,true)
+            end)
+            if not ok then
+                table.insert(result.missing_mission_guids,guid)
+                mark(result.unavailable,"missions")
+            elseif not append_mission(row) then break
+            else
+                areas[guid] = points
+                if has(row.assigned_unit_guids) then
+                    for _, u in ipairs(row.assigned_unit_guids) do requested[u]=true end
+                else mark(result.unavailable,"assignments") end
+            end
+        end
+    else
+        local ok, list = pcall(ScenEdit_GetMissions,selector)
+        if ok and has(list) then
+            for _, m in ipairs(collect(list)) do
+                local row = mission_summary(m,side,false)
+                if row.guid == "" then mark(result.unavailable,"missions")
+                elseif not append_mission(row) then break end
+            end
+        else mark(result.unavailable,"missions") end
+    end
+    if args.include_contacts then
+        local append_contact = budget("contacts",19000)
+        local ok, contacts = pcall(ScenEdit_GetContacts,selector)
+        if ok and has(contacts) then
+            for _, c in ipairs(collect(contacts)) do
+                local guid = object_guid(c)
+                if guid == "" then mark(result.unavailable,"contacts")
+                elseif not append_contact(Json.object({
+                    guid=guid, name=object_name(c), type=text_or(safe_get(c,{"type","Type"}),""),
+                    classification=nullable_text(safe_get(c,{"classificationlevel","ClassificationLevel"})),
+                    posture=nullable_text(safe_get(c,{"posture","Posture"})),
+                    latitude=nullable_number(safe_get(c,{"latitude","Latitude"})),
+                    longitude=nullable_number(safe_get(c,{"longitude","Longitude"})),
+                })) then break end
+            end
+        else mark(result.unavailable,"contacts") end
+    end
+    local ids = {}
+    for guid in pairs(requested) do table.insert(ids,guid) end
+    table.sort(ids)
+    result.unit_count = #ids
+    if #ids > 0 then
+        local own = by_guid(safe_get(side,{"units","Units"}))
+        local append_unit = budget("units",21000)
+        local offset, page = args.unit_offset, args.unit_limit
+        for n=offset+1,#ids do
+            local guid = ids[n]
+            if n > offset + page then result.next_unit_offset=n-1; break end
+            local ok, row = false,nil
+            if own[guid] then ok, row = pcall(unit_summary,guid,areas) end
+            if not ok then
+                table.insert(result.missing_unit_guids,guid)
+                mark(result.unavailable,"units")
+            elseif not append_unit(row) then
+                if n > offset+1 then result.next_unit_offset=n-1 end
+                break
+            end
+        end
+        if offset > 0 or has(result.next_unit_offset) then mark(result.truncated,"units") end
+    end
+    return result
+end
+end
+BRIDGE.register_workflows()

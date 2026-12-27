@@ -8495,6 +8495,7 @@ local function lua_call_result(arguments)
 end
 
 @@PLANNING@@
+@@WORKFLOWS@@
 
 -- This operation has no script or selector inputs. It never modifies an existing event.
 function UnitRead.ensure_end_capture()
@@ -9172,6 +9173,13 @@ local function dispatch()
         handler = function() return scenario_result(scenario, lineage_id) end
     elseif operation == "situation.get" then
         handler = function() return UnitRead.situation(scenario, lineage_id, arguments) end
+    elseif operation == "observation.get" then
+        handler = function()
+            return BRIDGE.observe(arguments,scenario,lineage_id,binding.run_id or binding.activation_id)
+        end
+    elseif operation == "plan.apply" then
+        preflight = function() return BRIDGE.plan_preflight(arguments,scenario,lineage_id) end
+        handler = function(context) return BRIDGE.apply_plan(arguments,context) end
     elseif operation == "end_capture.ensure" then
         handler = function() return UnitRead.ensure_end_capture() end
     elseif BRIDGE.planning_reads[operation] then
@@ -9629,6 +9637,7 @@ local function dispatch()
         CMO_AGENT_BRIDGE_END_BINDING = {
             lineage_id = lineage_id,
             activation_id = activation_id,
+            run_id = same_run and (binding.run_id or binding.activation_id) or activation_id,
             runtime_tag = BRIDGE.runtime_tag,
             accepted = accepted,
         }

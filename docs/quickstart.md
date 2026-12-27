@@ -3,12 +3,12 @@
 本页用于把已经安装好的 bridge 跑通。完整安装和跨框架配置见
 [installation.md](installation.md)。
 
-`v0.9.0` 是 Preview / GitHub Pre-release。请在想定副本上完成首次验证。
+`v0.10.0` 是 Preview / GitHub Pre-release。请在想定副本上完成首次验证。
 
 ## 1. 安装固定版本
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.9.0/cmo_agent_bridge-0.9.0-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.10.0/cmo_agent_bridge-0.10.0-py3-none-any.whl"
 uv tool install --python 3.12 $wheel
 uv tool update-shell
 ```
@@ -153,6 +153,21 @@ CLI 只用于安装、诊断和人工测试；Agent 正常工作应调用 `cmo_*
 `completed` 且所需握手成功时才算成功。MCP 客户端退出不会取消 `active` 请求，
 重启后会继续恢复；如果
 进程或想定 binding 已变化，旧请求会被拒绝或隔离，而不会跨想定执行。
+
+### 同时创建几支任务
+
+用同一份参数先调 `cmo_plan_preview`，确认后再调 `cmo_plan_apply`。预览不要求连接游戏。
+同一计划内可以用别名引用前置任务，最多 8 支新任务共用一张回执。回执 `completed` 后还要看
+`operation.result.verified`；若 `status=partial`，检查 `stopped_at` 和已生成的 GUID，
+按实际结果补缺，别重新提交整份计划。
+
+### 只想知道刚才发生了什么
+
+在推演运行时，用 `cmo_situation_delta` 记下检查点。稍后传回 `cursor`，或者把它交给
+`cmo_watch`，指定等待新接触、飞机出动、任务状态变化或消息等条件。观察工具不负责释放时间。
+同一次调用有现实时间和想定时间上限，默认不暂停。用 `cmo_mission_execution_get` 单独核对
+任务实际出动和区域活动；不要把编队本身再算成一架飞机。
+[输入示例、观察范围和部分成功处理](../plugins/cmo-agent-bridge/skills/operate-cmo/references/mission-workflows.md)
 
 ## 7. 选择正确模式
 

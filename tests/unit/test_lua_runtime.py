@@ -2746,6 +2746,201 @@ def test_reload_rejects_stale_requests_before_the_write_barrier(
     assert not run.set_unit_calls and not run.api_calls["set_weather"]
 
 
+def _workflow_plan() -> dict[str, object]:
+    return {
+        "side_guid": "SIDE-BLUE",
+        "allow_reassignment": True,
+        "missions": [
+            {
+                "id": "P",
+                "type": "patrol",
+                "subtype": "aaw",
+                "area": [[0, 0], [1, 2], [3, 4]],
+                "assigned_units": ["UNIT-BLUE-1"],
+                "after": ["S"],
+                "flight_size": 4,
+                "use_flight_size": True,
+                "minimum_aircraft_required": 2,
+                "on_station": 8,
+                "active": True,
+                "flight_plan": {"mode": "tot", "at": "2026/01/02 00:00:00"},
+            },
+            {"id": "S", "type": "support", "area": [[0, 1], [1, 2]]},
+        ],
+    }
+
+
+def test_plan_uses_forward_aliases_verifies_flights_and_redelivery_is_safe() -> None:
+    run = _run_lua("plan.apply", _workflow_plan(), repeat_dispatches=2)
+    result = cast(dict[str, Any], run.result)
+    patrol, support = result["missions"]
+    assert result["verified"] and result["status"] == "applied" and result["stopped_at"] is None
+    assert patrol["after_mission_guids"] == [support["mission_guid"]]
+    assert patrol["created_flight_guids"] == ["FLIGHT-1"]
+    assert patrol["active"] and not support["active"]
+    assert patrol["stage"] == support["stage"] == "verified"
+    assert run.assign_mission_calls == (("UNIT-BLUE-1", patrol["mission_guid"], False),)
+    assert len(run.api_calls["add_reference_point"]) == 5
+    assert len(run.api_calls["add_mission"]) == 2
+    assert len(run.api_calls["create_mission_flight_plan"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("override", "reason"),
+    [
+        ({"side_guid": "SIDE-RED"}, "current player"),
+        ({"scenario_guid": "not-here"}, "another scenario"),
+        ({"allow_reassignment": False}, "Already assigned"),
+    ],
+)
+def test_plan_live_preflight_fails_before_any_write(
+    override: dict[str, object], reason: str
+) -> None:
+    run = _run_lua("plan.apply", {**_workflow_plan(), **override}, expect_ok=False)
+    error = cast(dict[str, Any], run.result)
+    assert reason in error["details"]["reason"]
+    assert not error["mutation_not_started"]["execute_started"]
+    assert not run.api_calls.get("add_reference_point") and not run.api_calls.get("add_mission")
+
+
+def test_full_batch_is_executed_once_on_a_large_player_side() -> None:
+    vertices = [(0, 1), (1, 2), (2, 2), (3, 1), (2, 0), (1, 0)]
+    missions = [
+        {
+            "id": f"Test-{i}",
+            "type": "patrol",
+            "subtype": "aaw",
+            "assigned_units": [f"UNIT-BLUE-{n * 2:04d}" for n in range(i * 6, i * 6 + 6)],
+            "area": [[i * 5 + x, 20 + y] for x, y in vertices],
+            "after": [f"Test-{i - 1}"] if i else [],
+        }
+        for i in range(8)
+    ]
+    run = _run_lua(
+        "plan.apply",
+        {"side_guid": "SIDE-BLUE", "missions": missions},
+        large_unit_count=425,
+        repeat_dispatches=2,
+    )
+    result = cast(dict[str, Any], run.result)
+    assert result["verified"] and result["status"] == "applied"
+    assert len(run.api_calls["add_mission"]) == 8
+    assert len(run.assign_mission_calls) == len(set(run.assign_mission_calls)) == 48
+    assert len(run.api_calls["add_reference_point"]) == 48
+    rows = result["missions"]
+    assert [m["after_mission_guids"] for m in rows] == [[]] + [
+        [m["mission_guid"]] for m in rows[:-1]
+    ]
+
+
+def test_plan_preserves_player_contacts_and_ferry_destination_in_mixed_batch() -> None:
+    run = _run_lua(
+        "plan.apply",
+        {
+            "side_guid": "SIDE-BLUE",
+            "missions": [
+                {
+                    "id": "S",
+                    "type": "strike",
+                    "subtype": "land",
+                    "target_guids": ["CONTACT-BLUE-0", "CONTACT-BLUE-1"],
+                },
+                {"id": "F", "type": "ferry", "destination_guid": "UNIT-BLUE-0"},
+                {"id": "R", "type": "support", "reference_point_guids": ["RP-4", "RP-2"]},
+            ],
+        },
+    )
+    value = cast(dict[str, Any], run.result)
+    assert value["verified"] and value["status"] == "applied"
+    strike, ferry, relay = value["missions"]
+    assert all(not m["active"] and m["stage"] == "verified" for m in (strike, ferry, relay))
+    assert relay["reference_point_guids"] == ["RP-4", "RP-2"]
+    assert not run.api_calls.get("add_reference_point")
+    assert run.api_calls["add_mission"] == (
+        ("SIDE-BLUE", "S", "Strike", {"type": "land"}),
+        ("SIDE-BLUE", "F", "Ferry", {"destination": "UNIT-BLUE-0"}),
+        ("SIDE-BLUE", "R", "Support", {"zone": ("RP-4", "RP-2")}),
+    )
+    assert run.api_calls["assign_target"] == (
+        (("CONTACT-BLUE-0", "CONTACT-BLUE-1"), strike["mission_guid"]),
+    )
+
+
+@pytest.mark.parametrize(
+    ("later", "reason"),
+    [
+        ({"type": "ferry", "destination_guid": "UNIT-RED-1"}, "Missing own destination"),
+        (
+            {"type": "strike", "subtype": "land", "target_guids": ["CONTACT-EXPIRED"]},
+            "Not a current player contact",
+        ),
+    ],
+)
+def test_later_invalid_plan_target_prevents_earlier_edits(
+    later: dict[str, object], reason: str
+) -> None:
+    run = _run_lua(
+        "plan.apply",
+        {
+            "side_guid": "SIDE-BLUE",
+            "missions": [
+                {"id": "R", "type": "support", "area": [[1, 2], [2, 3]]},
+                {"id": "Later", **later},
+            ],
+        },
+        expect_ok=False,
+    )
+    error = cast(dict[str, Any], run.result)
+    assert reason in error["details"]["reason"]
+    assert not error["mutation_not_started"]["execute_started"]
+    assert not run.api_calls.get("add_reference_point") and not run.api_calls.get("add_mission")
+
+
+def test_plan_does_not_activate_or_replay_a_partly_built_batch() -> None:
+    run = _run_lua(
+        "plan.apply",
+        _workflow_plan(),
+        fixture_script="ScenEdit_CreateMissionFlightPlan=function(...) return nil end",
+        repeat_dispatches=2,
+    )
+    value = cast(dict[str, Any], run.result)
+    assert not value["verified"] and value["status"] == "partial"
+    assert value["stopped_at"] == "P:flight_plan"
+    assert value["missions"][0]["flight_status"] == "no_new_flights"
+    assert all(m["active"] is False and m["mission_guid"] for m in value["missions"])
+    assert len(run.api_calls["add_mission"]) == 2
+    assert len(run.assign_mission_calls) == 1
+
+
+def test_observation_limits_deep_reads_to_selected_player_units() -> None:
+    run = _run_lua(
+        "observation.get",
+        {"mission_guids": ["MISSION-BLUE-1"], "unit_guids": ["UNIT-RED-1", "UNIT-BLUE-1"]},
+    )
+    result = cast(dict[str, Any], run.result)
+    assert result["side_guid"] == "SIDE-BLUE"
+    assert result["score"] == 42 and len(result["contacts"]) == 2
+    assert result["missions"][0]["assigned_unit_guids"] == ["UNIT-BLUE-1"]
+    assert len(run.api_calls["get_unit"]) == 1
+    assert [u["guid"] for u in result["units"]] == ["UNIT-BLUE-1"]
+    assert result["units"][0]["operating"] is True
+    assert result["missing_unit_guids"] == ["UNIT-RED-1"] and result["unavailable"] == ["units"]
+    assert result["time_seconds"] == 1768478400
+
+
+def test_observation_baseline_does_not_scan_unit_wrappers() -> None:
+    run = _run_lua("observation.get", {}, large_unit_count=425)
+    result = cast(dict[str, Any], run.result)
+    assert result["missions"] and result["contacts"] and not result["units"]
+    assert not run.api_calls.get("get_unit")
+
+    selected = [f"UNIT-BLUE-{n:04d}" for n in range(32)]
+    focused = _run_lua("observation.get", {"unit_guids": selected}, large_unit_count=425)
+    sample = cast(dict[str, Any], focused.result)
+    assert not sample["truncated"] and len(focused.api_calls["get_unit"]) == 32
+    assert [u["guid"] for u in sample["units"]] == selected
+
+
 def test_situation_uses_one_player_and_bounded_lists() -> None:
     run = _run_lua("situation.get", {"page_size": 1})
     result = cast(dict[str, Any], run.result)

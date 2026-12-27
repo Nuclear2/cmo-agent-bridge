@@ -191,6 +191,9 @@ try {
         if ($planningEntries.Count -ne 1) {
             throw "Release wheel must contain the Operation Planner Lua fragment."
         }
+        if ($wheelArchive.Entries.FullName -notcontains 'cmo_agent_bridge/runtime_assets/workflows.lua.tmpl') {
+            throw "Release wheel must contain the mission and observation Lua fragment."
+        }
     }
     finally {
         $wheelArchive.Dispose()
