@@ -3951,6 +3951,9 @@ async def test_real_peer_error_without_terminal_proof_is_artifact_first_quaranti
             "unit_guid": "UNIT-INDETERMINATE",
             "name": "Outcome unknown 海峡",
         },
+        # This case needs an actual response, not a race against Windows runner I/O.
+        # The no-response path has its own timeout test.
+        timeout=2.0,
     )
     foreign_snapshot: RuntimeSnapshot | None = None
     if response_case == "cmo_lua_error":
