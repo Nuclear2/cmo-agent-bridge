@@ -92,6 +92,9 @@ Read only the relevant guide, before doing that work:
   restrictions, then activate. Mission dependencies and a unit's ordered mission list are separate
   from the bridge queue. Use [the planning tools](references/tool-catalog.md#operation-planner-and-flight-tools)
   for clocks, prerequisites and generated flights.
+- For terrain checks in a running scenario, use `cmo_terrain_point` or `cmo_terrain_batch`
+  for up to 100 points in one poll. Check the cover/elevation basis; individual samples
+  cannot prove line of sight or a safe route.
 - For linked new missions, use `cmo_plan_preview` offline, then `cmo_plan_apply` once after
   authority and live identity checks. Reuse local aliases inside the plan. The batch is one
   queue item, not a transaction. If partial, inspect `stopped_at` and existing IDs; never replay.

@@ -70,6 +70,8 @@ from cmo_agent_bridge.operations.models import (
     EmconValue,
     FuelStatePlannedUpdateValue,
     GroupSize,
+    Latitude,
+    Longitude,
     ManualThrottleValue,
     MissionCategory,
     MissionDetails,
@@ -106,6 +108,9 @@ from cmo_agent_bridge.operations.models import (
     SideResult,
     SpecialActionListResult,
     StrikeMinimumTriggerValue,
+    TerrainBatchItem,
+    TerrainBatchResult,
+    TerrainPointResult,
     UnitCombatStatusResult,
     UnitDetailResult,
     UnitCatalogResult,
@@ -831,6 +836,57 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         description=(
             "Return metadata, time state, and the current player-side GUID for the loaded CMO "
             "scenario. Resolve that GUID through cmo_side_list before live-player operations."
+        ),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def terrain_point(latitude: Latitude, longitude: Longitude) -> TerrainPointResult:
+        return await _invoke(
+            application,
+            "terrain.point",
+            {"latitude": latitude, "longitude": longitude},
+            TerrainPointResult,
+        )
+
+    server.add_tool(
+        terrain_point,
+        name="cmo_terrain_point",
+        title="Read CMO terrain at one location",
+        description=(
+            "One live, read-only CMO terrain sample in decimal degrees. Returns elevation in "
+            "metres, slope, cover and an estimated land/water classification. Cover takes "
+            "precedence over elevation. Not a range or line-of-sight calculation."
+        ),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
+    async def terrain_batch(
+        items: Annotated[
+            list[TerrainBatchItem],
+            Field(
+                min_length=1,
+                max_length=100,
+                description="Ordered points with unique, nonempty query_id (max 128 UTF-8 bytes).",
+            ),
+        ],
+    ) -> TerrainBatchResult:
+        return await _invoke(
+            application,
+            "terrain.batch",
+            {"items": [item.model_dump(mode="json") for item in items]},
+            TerrainBatchResult,
+        )
+
+    server.add_tool(
+        terrain_batch,
+        name="cmo_terrain_batch",
+        title="Read an ordered batch of CMO terrain samples",
+        description=(
+            "One live read for 1–100 terrain points in decimal degrees. Preserves query_id and "
+            "input order. Same estimated land/water classification as cmo_terrain_point. "
+            "Split large batches if the encoded result exceeds 48 KiB."
         ),
         annotations=_read_only_annotations(),
         structured_output=True,

@@ -1156,6 +1156,47 @@ async def test_server_lifespan_starts_and_stops_durable_queue_worker() -> None:
 
 
 @pytest.mark.asyncio
+async def test_terrain_tools_are_callable_ordered_reads_and_publish_bounds() -> None:
+    point: dict[str, JsonValue] = {"latitude": -12.0, "longitude": 52.0}
+    sample: dict[str, JsonValue] = {
+        **point,
+        "elevation_m": -45.0,
+        "is_land": False,
+        "slope": None,
+        "cover_text": "Water",
+        "cover_value": 0,
+        "classification_reason": "water land-cover",
+    }
+    ids = ["水" * 42 + "ab", "a"]
+    inputs: dict[str, JsonValue] = {"items": [dict(point, query_id=q) for q in ids]}
+    output: dict[str, JsonValue] = {"items": [dict(sample, query_id=q) for q in ids]}
+    app = _FakeApplication({"terrain.point": _success(sample), "terrain.batch": _success(output)})
+    server = create_mcp_server(app)
+    tools = {t.name: t for t in await server.list_tools()}
+    for name in ("cmo_terrain_point", "cmo_terrain_batch"):
+        tool = tools[name]
+        assert tool.annotations is not None and tool.annotations.readOnlyHint is True
+        assert tool.outputSchema is not None
+    bounds = tools["cmo_terrain_batch"].inputSchema["properties"]["items"]
+    assert (bounds["minItems"], bounds["maxItems"]) == (1, 100)
+    assert _structured_result(await server.call_tool("cmo_terrain_point", point)) == sample
+    assert _structured_result(await server.call_tool("cmo_terrain_batch", inputs)) == output
+    invalid: tuple[tuple[str, dict[str, JsonValue]], ...] = (
+        ("cmo_terrain_point", {"latitude": 90.1, "longitude": 52}),
+        ("cmo_terrain_batch", {"items": []}),
+        ("cmo_terrain_batch", {"items": [dict(point, query_id="水" * 43)]}),
+    )
+    for name, args in invalid:
+        with pytest.raises(ToolError):
+            await server.call_tool(name, args)
+    assert app.calls == [
+        _Call("terrain.point", point, None),
+        _Call("terrain.batch", inputs, None),
+    ]
+    assert not app.submissions
+
+
+@pytest.mark.asyncio
 async def test_server_exposes_local_tools_with_operation_annotations() -> None:
     server = create_mcp_server(_FakeApplication({}))
     init = server._mcp_server.create_initialization_options()  # pyright: ignore[reportPrivateUsage]
@@ -1181,6 +1222,8 @@ async def test_server_exposes_local_tools_with_operation_annotations() -> None:
         "cmo_request_cancel",
         "cmo_queue_status",
         "cmo_scenario_get",
+        "cmo_terrain_point",
+        "cmo_terrain_batch",
         "cmo_editor_object_get",
         "cmo_editor_object_delete_preview",
         "cmo_editor_object_delete_confirm",

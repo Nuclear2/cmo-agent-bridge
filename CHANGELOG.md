@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+- 新增只读地形工具 `cmo_terrain_point` 和 `cmo_terrain_batch`。一次最多取 100 个点，
+  按输入顺序返回海拔、坡度、覆盖类型和海陆判断。感谢 [@keymaster4225](https://github.com/keymaster4225)
+  贡献[实现和测试](https://github.com/Nuclear2/cmo-agent-bridge/pull/2)。
 - Windows 读不到进程路径时，改用受限查询核对映像和启动时间。诊断会区分已保存与实际
   生效的写入开关，并提示何时需要重启。感谢 [@gcfgcw4c7v-lab](https://github.com/gcfgcw4c7v-lab)
   提供 [Matrix 版的复现细节](https://github.com/Nuclear2/cmo-agent-bridge/issues/3)。

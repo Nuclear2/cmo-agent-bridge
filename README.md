@@ -377,6 +377,7 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 - [快速上手](docs/quickstart.md)
 - [安装、升级与卸载](docs/installation.md)
 - [各 Agent 框架配置](docs/frameworks/README.md)
+- [地形采样：单点与批量查询（当前源码）](docs/spatial-queries.md)
 - [0.10.1 实机验证](docs/validation-0.10.1.md)
 - [0.10.0 实机验证](docs/validation-0.10.0.md)
 - [0.9.0 实机验证](docs/validation-0.9.0.md)

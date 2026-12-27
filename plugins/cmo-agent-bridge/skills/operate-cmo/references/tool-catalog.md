@@ -68,8 +68,16 @@ Never infer `CURRENT` from an official Lua function. Never call a proposed tool 
 | Tool | Primary inputs | Use and boundary |
 |---|---|---|
 | `cmo_scenario_file_get` | absolute .scen/.save, optional game_root, section, offset, limit | Host-only saved-side snapshot. No binding or poll. See details below. |
+| `cmo_terrain_point` | latitude `-90..90`, longitude `-180..180` | Read CMO elevation, slope, land cover, and normalized land/water classification for one point |
+| `cmo_terrain_batch` | 1..100 uniquely identified latitude/longitude points | Perform the same terrain read in caller order; one failed CMO query fails the request explicitly |
 | `cmo_situation_get` | page_size 1–50 (25 default) | Current player, scenario, score, bounded units, contacts, missions and points in one poll; follow up on truncated or unavailable sections. |
 | `cmo_end_capture_ensure` | no arguments | Queued, fixed-script setup after successful connection; see [setup](setup.md#ensure-the-end-capture-event). Require verified existing or created status. |
+
+For live terrain samples use decimal degrees. Give each batch item a distinct nonempty
+`query_id` (up to 128 UTF-8 bytes). Split batches that exceed 48 KiB of encoded results.
+`is_land` estimates land/water from cover first, then elevation if cover is unavailable or
+invalid. Check `classification_reason` around coasts and below sea level. Samples do not
+verify a whole route, visibility or line of sight. These calls require live Lua polling.
 
 For `cmo_scenario_file_get` use an absolute `scenario_path` and a trusted installed CMO
 `game_root` if not already configured. No bridge preparation, running game or release of
