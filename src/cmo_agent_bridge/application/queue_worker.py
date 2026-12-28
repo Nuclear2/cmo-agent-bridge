@@ -397,11 +397,10 @@ class QueueWorker:
             return
         self._queue_store.quarantine(
             active.request_id,
-            canonical_queue_json(
-                QueueError(
-                    code=ErrorCode.INDETERMINATE_OUTCOME,
-                    message="recovered queue operation has no definitive terminal result",
-                ).model_dump(mode="json")
+            _queue_error_json(
+                ledger.error_json if ledger.state is HostRequestState.QUARANTINED else None,
+                fallback=ErrorCode.INDETERMINATE_OUTCOME,
+                message="recovered queue operation has no definitive terminal result",
             ),
             at_ms=at_ms,
         )

@@ -12,7 +12,12 @@ from pydantic import (
 
 from cmo_agent_bridge.errors import BridgeError, ErrorCode
 from cmo_agent_bridge.operations.kinds import OperationClass
-from cmo_agent_bridge.operations.models import ReconcileCommitWireArgs
+from cmo_agent_bridge.operations.models import (
+    ReconcileCommitWireArgs,
+    UnitAttackContactArgs,
+    UnitRefuelArgs,
+)
+from cmo_agent_bridge.operations.registry import FrozenInvocation
 from cmo_agent_bridge.protocol.models import (
     CancelAckResult,
     DeliveryKind,
@@ -25,6 +30,7 @@ from cmo_agent_bridge.protocol.response_models import (
     RejectedSettlement,
     ResponseCorrelation,
     ResponseEnvelope,
+    ResponseError,
     Settlement,
 )
 from cmo_agent_bridge.protocol.runtime import derive_runtime_tag
@@ -297,6 +303,34 @@ def _validate_mutation_not_started_evidence(
         raise _protocol_error("mutation-not-started evidence operation does not match")
 
 
+def is_confirmed_command_rejection(error: ResponseError, invocation: FrozenInvocation) -> bool:
+    """Only a documented negative API return can settle an already attempted command."""
+    if (
+        error.code is not ErrorCode.CMO_LUA_ERROR
+        or error.mutation_not_started is not None
+        or invocation.effective_class is not OperationClass.MUTATION
+    ):
+        return False
+    details = error.details
+    reason = details.get("reason")
+    if (
+        details.get("operation") != invocation.contract.name
+        or details.get("outcome") != "command_rejected"
+        or not isinstance(reason, str)
+        or not reason
+    ):
+        return False
+    args = invocation.wire_arguments
+    if invocation.contract.name == "unit.refuel" and isinstance(args, UnitRefuelArgs):
+        return details.get("unit_guid") == args.unit_guid
+    if invocation.contract.name == "unit.attack_contact" and isinstance(args, UnitAttackContactArgs):
+        return (
+            details.get("unit_guid") == args.attacker_unit_guid
+            and details.get("contact_guid") == args.contact_guid
+        )
+    return False
+
+
 def _classify_error_settlement(
     envelope: ResponseEnvelope,
     expectation: ResponseExpectation,
@@ -312,7 +346,9 @@ def _classify_error_settlement(
         OperationClass.READ,
     }:
         return RejectedSettlement(state="rejected", error=error)
-    if error.mutation_not_started is not None:
+    if error.mutation_not_started is not None or is_confirmed_command_rejection(
+        error, expectation.invocation
+    ):
         return RejectedSettlement(state="rejected", error=error)
     return None
 

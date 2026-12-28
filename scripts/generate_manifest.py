@@ -103,7 +103,11 @@ VALID_ARGUMENTS: dict[str, dict[str, object]] = {
         ]
     },
     "situation.get": {},
-    "observation.get": {"mission_guids": ["M-1"], "unit_guids": ["UNIT-1"]},
+    "observation.get": {
+        "mission_guids": ["M-1"],
+        "unit_guids": ["UNIT-1"],
+        "include_unit_status": True,
+    },
     "plan.apply": {
         "side_guid": "SIDE-1",
         "missions": [
@@ -165,7 +169,10 @@ VALID_ARGUMENTS: dict[str, dict[str, object]] = {
     "unit.overview": {"side_guid": "SIDE-1"},
     "unit.get": {"unit_guid": "UNIT-1"},
     "unit.combat_status.get": {"unit_guid": "UNIT-1"},
-    "unit.operational_status.batch": {"unit_guids": ["UNIT-1", "UNIT-2"]},
+    "unit.operational_status.batch": {
+        "unit_guids": ["UNIT-1", "UNIT-2"],
+        "include_readiness": True,
+    },
     "unit.loadout.get": {"unit_guid": "UNIT-1"},
     "unit.engagement_options.get": {
         "side_guid": "SIDE-1",

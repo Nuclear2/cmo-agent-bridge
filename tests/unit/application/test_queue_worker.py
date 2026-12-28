@@ -23,7 +23,7 @@ from cmo_agent_bridge.application.queue_worker import (  # pyright: ignore[repor
     QueueWorker,
     _queue_error_json,  # pyright: ignore[reportPrivateUsage]
 )
-from cmo_agent_bridge.errors import ErrorCode
+from cmo_agent_bridge.errors import BridgeError, ErrorCode
 from cmo_agent_bridge.operations.registry import OPERATION_REGISTRY
 from cmo_agent_bridge.protocol.canonical import canonical_body_bytes, request_sha256
 from cmo_agent_bridge.protocol.manifest import ManifestCatalog, ReleaseBinding
@@ -789,6 +789,39 @@ async def test_recovery_owner_is_resolved_after_waiting_for_worker_session(
     assert await asyncio.wait_for(running, timeout=1) is True
     assert transport.resolved_owner == second.request_id
     assert [command.request_id for command in channel.commands] == [second.request_id]
+
+
+@pytest.mark.asyncio
+async def test_quarantined_receipt_keeps_readback_reason_without_replay(tmp_path: Path) -> None:
+    details = {"response_code": "CMO_LUA_ERROR", "response_reason": "setting did not match"}
+
+    def fail(command: ExchangeCommand) -> ResponseArtifact:
+        assert command.request_id == first.request_id
+        _insert_prepared_ledger(rig, first)
+        error = BridgeError(ErrorCode.INDETERMINATE_OUTCOME, "unverified change", details)
+        rig.ledger.transition(
+            first.request_id,
+            expected_states=frozenset({HostRequestState.PREPARED}),
+            new_state=HostRequestState.QUARANTINED,
+            updated_at_ms=1_200,
+            error_json=canonical_queue_json(error.to_payload()).decode("utf-8"),
+        )
+        raise error
+
+    rig = _rig(tmp_path, channel=_Channel(report=_no_pending(), responder=fail))
+    first = _submit(rig, 3)
+    second = _submit(rig, 4)
+    assert await rig.worker.run_once() is True
+    assert await rig.worker.run_once() is False
+    stored = rig.queue.get(first.request_id)
+    assert stored is not None and stored.state is QueuedOperationState.QUARANTINED
+    assert stored.error_json is not None
+    error = QueueError.model_validate_json(stored.error_json)
+    assert error.code is ErrorCode.INDETERMINATE_OUTCOME
+    assert error.details == details
+    waiting = rig.queue.get(second.request_id)
+    assert waiting is not None and waiting.state is QueuedOperationState.QUEUED
+    assert len(rig.channel.commands) == 1
 
 
 @pytest.mark.asyncio

@@ -25,6 +25,7 @@ from cmo_agent_bridge.protocol.response_models import (
     CompletedSettlement,
     RejectedSettlement,
     ResponseArtifact,
+    ResponseError,
 )
 from cmo_agent_bridge.protocol.runtime import RuntimeSnapshot
 from cmo_agent_bridge.state.models import (
@@ -61,6 +62,23 @@ from cmo_agent_bridge.transports.file_bridge.process_guard import (
     require_single_instance,
 )
 from cmo_agent_bridge.transports.file_bridge.response_waiter import ResponseWaiter
+
+
+def unsettled_response_error(request_id: UUID, response: ResponseError) -> BridgeError:
+    """Keep the runtime diagnostic without claiming a mutation was rolled back."""
+    details: dict[str, object] = {
+        "request_id": str(request_id),
+        "reason": "response_without_terminal_settlement",
+        "response_code": response.code.value,
+    }
+    reason = response.details.get("reason")
+    if isinstance(reason, str) and reason:
+        details["response_reason"] = reason[:1024]
+    return BridgeError(
+        ErrorCode.INDETERMINATE_OUTCOME,
+        "mutation response does not prove a terminal outcome",
+        details,
+    )
 
 
 def _invalid_argument(message: str) -> BridgeError:
@@ -1828,15 +1846,7 @@ class RecoveryManager:
             )
         response_error = accepted.envelope.error
         if settlement is None and response_error is not None:
-            raise BridgeError(
-                ErrorCode.INDETERMINATE_OUTCOME,
-                "mutation response does not prove a terminal outcome",
-                {
-                    "request_id": str(request_id),
-                    "reason": "response_without_terminal_settlement",
-                    "response_code": response_error.code.value,
-                },
-            )
+            raise unsettled_response_error(request_id, response_error)
         raise _state_conflict("accepted cancellation response has no terminal classification")
 
     def _quarantine_accepted_artifact(

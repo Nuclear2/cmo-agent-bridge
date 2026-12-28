@@ -451,6 +451,41 @@ async def test_success_accepts_only_correlated_phase_records(
         assert (await controller.get_state()).state is SimulationRunState.PAUSED
 
 
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_helper_exit_during_pipe_cleanup_preserves_cancel_or_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    reading, eof = asyncio.Event(), asyncio.Event()
+
+    class ExitedHelper:
+        async def communicate(self) -> tuple[bytes, bytes]:
+            reading.set()
+            await eof.wait()
+            return b"", b"last phase"
+
+        def kill(self) -> None:
+            eof.set()
+            raise ProcessLookupError("already exited")
+
+    async def spawn(*args: object, **kwargs: object) -> ExitedHelper:
+        return ExitedHelper()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    async with asyncio.timeout(2):
+        task = asyncio.create_task(
+            _run_process(["helper"], cwd=tmp_path, timeout_seconds=5.0 if cancel else 0.02)
+        )
+        await reading.wait()
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(UiTimeProcessTimeout) as caught:
+                await task
+            assert caught.value.stderr == b"last phase"
+
+
 async def test_process_timeout_retains_diagnostics_written_before_deadline(tmp_path: Path) -> None:
     # A standalone Python child exercises pipe cancellation; this never opens CMO or UIA.
     with pytest.raises(UiTimeProcessTimeout) as caught:
@@ -490,7 +525,8 @@ async def test_verified_pause_on_notice_does_not_invoke_pause_again(tmp_path: Pa
     assert len(runner.calls) == 1
 
 
-async def test_ui_acknowledgement_requires_this_exact_dialog(tmp_path: Path) -> None:
+@pytest.mark.parametrize("second", ["Second", "First"])
+async def test_ui_acknowledgement_requires_this_exact_dialog(tmp_path: Path, second: str) -> None:
     process = _process(tmp_path)
     identifier = "1" * 64
     notice = {
@@ -506,11 +542,11 @@ async def test_ui_acknowledgement_requires_this_exact_dialog(tmp_path: Path) -> 
     reader = _Runner(UiTimeProcessResult(0, json.dumps(payload).encode(), b""))
     state = await _controller(process, reader, _Inspector((process,), (process,))).get_state()
     assert state.dialog and state.dialog.id == identifier and state.dialog.messages is None
-    closed = {"ok": True, "closed": True, "dialog": {**notice, "messages": ["First", "Second"]}}
+    closed = {"ok": True, "closed": True, "dialog": {**notice, "messages": ["First", second]}}
     runner = _Runner(UiTimeProcessResult(0, json.dumps(closed).encode(), b""))
     controller = _controller(process, runner, _Inspector(*[(process,)] * 4))
     reply = await controller.acknowledge_dialog(identifier)
-    assert reply.closed and reply.dialog.messages == ["First", "Second"]
+    assert reply.closed and reply.dialog.messages == ["First", second]
     cmd = runner.calls[0][0]
     assert cmd[cmd.index("-Action") + 1] == "acknowledge-dialog"
     assert cmd[cmd.index("-DialogId") + 1] == identifier
@@ -658,6 +694,7 @@ def test_time_control_finds_game_form_when_windows_reports_same_process_popup() 
         function Assert-ProcessIdentity { @{ MainWindowHandle = [IntPtr]22 } }
         function Get-CmoTopLevelWindows { $script:windows }
         function Read-CmoDialog { @{ type = "unknown" } }
+        function Get-TimeControlRoot($Root) { $Root }
         function Throw-UiFailure($Code, $Message, $Details) { throw $Code }
         function Get-UniqueControl($Root, $AutomationId, $ControlType) {
             if ($AutomationId -ne "TimeComboBox" -or !$Root.combo) { throw 'NO_COMBO' }
@@ -730,6 +767,65 @@ def test_time_control_finds_game_form_when_windows_reports_same_process_popup() 
     assert result.stdout == b"resolver ok"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows time transition snapshots")
+def test_time_action_reports_observations_without_restarting_a_transition() -> None:
+    """Run the shipped snapshot code with a fake toolbar; no game or desktop access."""
+    powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+    if powershell is None:
+        pytest.skip("PowerShell is unavailable")
+    source = (
+        Path(__file__).parents[2] / "src/cmo_agent_bridge/host_assets/ui_time_controller.ps1"
+    ).read_text(encoding="utf-8")
+    snapshot = source[source.index("function Get-Snapshot") : source.index("function Wait-Original")]
+    script = (
+        "$ErrorActionPreference='Stop'\nSet-StrictMode -Version Latest\n"
+        + snapshot
+        + r"""
+        $ProcessId = 123
+        $Context = @{
+            controls = 'toolbar'; run_control = 'toggle'; combo = 'combo'
+            process = 123; root = @{Current=@{Name='test'}}; handle = [IntPtr]10
+        }
+        function Get-CmoProcessIdentity { @{ StartMs = 10; Executable = 'test' } }
+        function Get-RunControl($Root) { if ($Root -ne 'toolbar') { throw 'wrong root' }; 'toggle' }
+        function Get-RunState($RunControl) { $script:seen += 'state'; 'running' }
+        function Get-RateCode($ComboBox) { $script:seen += 'rate'; 3 }
+        function Wait-RunState($Root, $ExpectedState) {
+            if ($Root -ne 'toolbar') { throw 'wrong state root' }
+            $script:seen += "state:$ExpectedState"; 'paused'
+        }
+        function Wait-TimeRate($Root, $ExpectedRateCode) {
+            if ($Root -ne 'toolbar') { throw 'wrong rate root' }
+            $script:seen += "rate:$ExpectedRateCode"; 4
+        }
+        function Verify($Action, [int]$RateCode, $calls, $state, $rate) {
+            $script:seen = @()
+            $result = Get-Snapshot -Context $Context
+            if (($script:seen -join ',') -ne $calls -or
+                $result.state -ne $state -or $result.rate_code -ne $rate) {
+                throw "Unexpected $Action $RateCode / $script:seen / $($result.state) $($result.rate_code)"
+            }
+        }
+        Verify 'get' -1 'state,rate' 'running' 3
+        Verify 'pause' -1 'state:paused,rate' 'paused' 3
+        Verify 'resume' -1 'state:running,rate' 'paused' 3
+        Verify 'resume' 5 'state:running,rate:5' 'paused' 4
+        Verify 'set-rate' 1 'state,rate:1' 'running' 4
+        Verify 'play-1x' -1 'state:running,rate:0' 'paused' 4
+        [Console]::Out.Write('snapshot ok')
+    """
+    )
+    result = subprocess.run(
+        [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        timeout=15,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert result.stdout == b"snapshot ok"
+
+
 def test_packaged_helper_uses_semantic_controls_without_input_injection() -> None:
     script = (
         Path(__file__).parents[2]
@@ -777,6 +873,9 @@ def test_packaged_helper_uses_semantic_controls_without_input_injection() -> Non
         assert forbidden not in script and forbidden not in dialogs
     for forbidden in ("SetForegroundWindow", "SetActiveWindow", ".SetFocus(", ".Invoke("):
         assert forbidden not in dialogs
+    assert 'page.ToolbarButton(pid, "Close");' in dialogs
+    assert 'ToolbarButton(pid, "Close + Resume")' not in dialogs
+    assert "WindowPattern" not in dialogs
 
 
 def test_packaged_helper_restores_only_from_cmo_with_detached_input_fallback() -> None:
@@ -829,8 +928,8 @@ def test_helper_read_and_rate_search_avoid_redundant_or_desktop_subtree_scans() 
 
 
 @pytest.mark.skipif(os.name != "nt", reason="validates installed Windows UI Automation API")
-def test_helper_comparison_calls_resolve_to_real_uia_methods() -> None:
-    """Compile the actual reader and reflect UIA calls; never instantiate UI or access CMO."""
+def test_helper_compiles_against_uia_and_checks_message_navigation() -> None:
+    """Exercise page checks and reflect UIA calls without creating UI or accessing CMO."""
 
     powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
     if powershell is None:
@@ -855,11 +954,58 @@ def test_helper_comparison_calls_resolve_to_real_uia_methods() -> None:
         if (![CmoDialog].GetMethod('Inspect') -or ![CmoDialog].GetMethod('Acknowledge')) {
             throw 'CMO dialog methods are missing'
         }
+        # Exercise the actual page transition predicate without a live window.
+        $flags = [Reflection.BindingFlags]'NonPublic, Instance'
+        function Page([bool]$prev, [bool]$next, [string]$body) {
+            $row = New-Object CmoDialog
+            $row.allowed_action = 'read_all_and_close'
+            $row.text = $body
+            [CmoDialog].GetField('previous', $flags).SetValue($row, $prev)
+            [CmoDialog].GetField('next', $flags).SetValue($row, $next)
+            return $row
+        }
+        $first = Page $false $true 'same'
+        $middle = Page $true $true 'same'
+        $other = Page $true $true 'different'
+        $last = Page $true $false 'same'
+        $advanced = [CmoDialog].GetMethod('PageAdvanced', $flags)
+        function Advanced($source, $target, $forward) {
+            return $advanced.Invoke($source, @($target.PSObject.BaseObject, $forward))
+        }
+        if (!(Advanced $first $last $true) -or
+            !(Advanced $last $first $false) -or
+            !(Advanced $first $middle $true) -or
+            !(Advanced $middle $last $true) -or
+            !(Advanced $middle $other $true) -or
+            (Advanced $middle $middle $true) -or
+            (Advanced $first $first $true) -or
+            (Advanced $last $first $true)) {
+            throw 'CMO page transition not verified correctly'
+        }
+        # Two identical middle pages have identical buttons. The WebView
+        # replaces its document; a missing runtime ID must not look like motion.
+        $again = Page $true $true 'same'
+        $doc = [CmoDialog].GetField('documentId', $flags)
+        $doc.SetValue($middle, 'one')
+        if ((Advanced $middle $again $true) -or (Advanced $again $middle $false)) {
+            throw 'Transient missing document was treated as a new page'
+        }
+        $doc.SetValue($again, 'one')
+        if ((Advanced $middle $again $true)) { throw 'Same document counted twice' }
+        $doc.SetValue($again, 'two')
+        if (!(Advanced $middle $again $true) -or !(Advanced $again $middle $false)) {
+            throw 'New document with identical text and buttons was lost'
+        }
+        $last.allowed_action = $null
+        if ((Advanced $first $last $true)) { throw 'Unreadable page accepted' }
         $calls = @($ast.FindAll({ param($node)
             $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
             $node.Static -and $node.Member.Value -eq 'Compare'
         }, $true))
-        if ($calls.Count -ne 2) { throw 'Expected both combo and popup identity comparisons' }
+        $pairs = @($calls | ForEach-Object { $_.Arguments.Extent.Text -join ',' })
+        foreach ($pair in '$Root,$parent', '$container,$ComboBox', '$window,$Root') {
+            if ($pair -notin $pairs) { throw ('Missing UIA identity comparison: ' + $pair) }
+        }
         foreach ($call in $calls) {
             $type = $call.Expression.TypeName.GetReflectionType()
             if ($null -eq $type) { throw 'Comparison declaring type was not found' }
@@ -871,7 +1017,7 @@ def test_helper_comparison_calls_resolve_to_real_uia_methods() -> None:
                 throw ('Missing static bool Compare(AutomationElement, AutomationElement): ' + $type)
             }
         }
-        [Console]::Out.Write('validated 2 UIA comparison signatures')
+        [Console]::Out.Write('validated UIA comparison signatures')
     """
     result = subprocess.run(
         [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
@@ -882,4 +1028,4 @@ def test_helper_comparison_calls_resolve_to_real_uia_methods() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
-    assert result.stdout == b"validated 2 UIA comparison signatures"
+    assert result.stdout == b"validated UIA comparison signatures"

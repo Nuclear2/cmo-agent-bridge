@@ -115,9 +115,9 @@ Build the picture with:
 
 - `cmo_scenario_get`, `cmo_scenario_context_get`, `cmo_side_list`,
   `cmo_side_posture_get`, and existing missions;
-- a friendly `cmo_unit_catalog` force index, filtered native `cmo_unit_overview` slices, then narrow
-  exact unit detail, combat status, loadout, inventory, doctrine, WRA, and EMCON for decision-relevant
-  candidates; do not default a large-side assessment to legacy full `cmo_unit_list`;
+- a friendly `cmo_unit_catalog` force index, filtered `cmo_unit_overview` slices and
+  [batch readiness and equipment checks](live-operations.md#build-the-operating-picture).
+  Resolve effective doctrine, WRA and EMCON at the relevant scope; avoid a full `cmo_unit_list`;
 - observer-side contacts, including age, uncertainty area, detection sources, emissions, possible
   matches, BDA, and weapon allocations; for candidate shooter/contact pairs, use
   `cmo_unit_engagement_options_get` to screen immediate inventory, observed geometry, target
@@ -202,8 +202,8 @@ creation request to complete and retain its GUID before dependent work. Then:
 1. configure zones, tracks, targets, schedules, flight or group sizes, on-station requirements,
    route profiles, and mission-specific options;
 2. read effective doctrine and WRA, then apply deliberate mission overrides and EMCON;
-3. inspect candidate readiness, damage, actual fuel, loadout, sensors, mounts, magazines, and host
-   stocks;
+3. reuse current batch results for each candidate. Check specific weapons, sensors or host
+   stocks where the plan depends on them;
 4. assign main, support, escort, and reserve forces without double-committing them;
 5. read back the complete assembled mission;
 6. activate it only when its dependencies and decision gate are satisfied.

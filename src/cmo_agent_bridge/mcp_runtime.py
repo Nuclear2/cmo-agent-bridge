@@ -92,6 +92,7 @@ _ERROR_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(
 RuntimeState = Literal["ready", "unconfigured", "not_prepared", "error"]
 _T = TypeVar("_T")
 _LOGGER = logging.getLogger(__name__)
+_READ_PREFLIGHT_SECONDS = 0.75
 _OBSERVATION_RECHECK_SECONDS = 2.0
 _TERMINAL_QUEUE_STATES = frozenset(
     {
@@ -738,31 +739,39 @@ class McpRuntimeManager:
 
         async with self._ui_gate:
             async with self._new_ui_lock(runtime):
-                await self._raise_if_cmo_is_paused(operation)
                 if monitor_read:
                     return await self._read_while_running(operation, action)
+                await self._raise_if_cmo_is_paused(operation)
                 return await action()
         raise RuntimeError("UI coordination lock unexpectedly suppressed CMO exchange")
 
     async def _read_while_running(self, operation: str, action: Callable[[], Awaitable[_T]]) -> _T:
-        async def monitor() -> None:
-            while True:
-                await asyncio.sleep(_OBSERVATION_RECHECK_SECONDS)
-                await self._raise_if_cmo_is_paused(operation)
+        async def recheck() -> None:
+            await asyncio.sleep(_OBSERVATION_RECHECK_SECONDS)
+            await self._raise_if_cmo_is_paused(operation)
 
-        # Race the UI probe, not the transport timeout. A response that arrives
-        # while UIA is busy wins; the normal fast path performs no extra UI read.
-        pending = asyncio.ensure_future(action())
-        probe = asyncio.create_task(monitor())
+        # Normally a paused or blocked window is detected before publishing.
+        # A busy UIA provider can take many seconds even while Lua is healthy.
+        # Keep that *same* probe alive alongside one cancellable read after a
+        # short head start. Never race a handshake, write or recovery this way.
+        probe = asyncio.create_task(self._raise_if_cmo_is_paused(operation))
+        pending: asyncio.Future[_T] | None = None
         try:
-            await asyncio.wait((pending, probe), return_when=asyncio.FIRST_COMPLETED)
-            if not pending.done():
+            await asyncio.wait((probe,), timeout=_READ_PREFLIGHT_SECONDS)
+            if probe.done():
+                await probe
+                probe = asyncio.create_task(recheck())
+            pending = asyncio.ensure_future(action())
+            while True:
+                await asyncio.wait((pending, probe), return_when=asyncio.FIRST_COMPLETED)
+                if pending.done():
+                    return await pending
                 try:
                     await probe
                 except BridgeError as error:
                     raise BridgeError(
                         error.code,
-                        "CMO stopped during a read-only request; not retried",
+                        "CMO is paused or blocked; read-only request stopped without retry",
                         {
                             **error.details,
                             "phase": "awaiting_read",
@@ -773,12 +782,16 @@ class McpRuntimeManager:
                             ),
                         },
                     ) from error
-            return await pending
+                probe = asyncio.create_task(recheck())
         finally:
-            # Await normal read cancellation/idle publication before releasing either lock.
-            pending.cancel()
+            # Both the helper process and any read's idle inbox publication
+            # must finish before another call can enter either gate.
             probe.cancel()
-            await asyncio.gather(pending, probe, return_exceptions=True)
+            if pending is None:
+                await asyncio.gather(probe, return_exceptions=True)
+            else:
+                pending.cancel()
+                await asyncio.gather(pending, probe, return_exceptions=True)
 
     async def _raise_if_cmo_is_paused(self, operation: str) -> None:
         try:

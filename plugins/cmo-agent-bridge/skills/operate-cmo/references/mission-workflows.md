@@ -30,9 +30,12 @@ Pass the same object to `cmo_plan_preview` and (only when authorized) `cmo_plan_
 - Preview needs no game. It checks syntax, duplicate names/assignments, cycles, fixed-flight
   thresholds and point names. It cannot check that a live object exists or that CMO will fly.
   Include the scenario GUID, confirm player identity and inspect current assignments. Only set
-  `allow_reassignment` to move units intentionally. Preview is not an authorization token.
-- Use 1–8 new missions per batch, at most 48 units and 48 new points total. For patrol (3+) or
-  support (2+) use ordered [latitude, longitude] vertices without repeating the start, **or**
+  `allow_reassignment` to move units intentionally. Moving the last aircraft off a flight
+  can remove that flight from the old mission. Check both missions when the plan matters;
+  reassignment back is not an undo. Preview is not an authorization token.
+- Use 1–8 new missions per batch, at most 48 units and 48 new points total. For a patrol
+  polygon (3+) or support track (2+) use ordered [latitude, longitude] points without repeating
+  the start in `area`, **or**
   existing RP GUIDs, not both. A strike needs a subtype; use player contact GUIDs for any
   initial targets. To defer targeting, keep it inactive until targets are assigned and checked.
   A ferry needs a friendly destination on the player's own side. Use the schema for exact enums.
@@ -47,8 +50,13 @@ Pass the same object to `cmo_plan_preview` and (only when authorized) `cmo_plan_
 
 `cmo_plan_apply` returns **one** receipt. While paused it waits in the normal queue. Keep
 the request ID, wait for it in an authorized running window or use a pulse covering all pending
-IDs. One Lua callback does the batch; this does not mean one tick of elapsed time. Check
-`operation.state`, `result.status`, `verified`, per-mission GUIDs and stages. Preflight can
+IDs. One Lua callback does the batch, including assignment checks and any flight generation.
+For several missions, many assignments or other queued work, budget the pulse for the **whole**
+queue. If a longer 1x window is acceptable, use e.g. `timeout_seconds=30` instead of the 10 s
+default. The pulse stops early on completion. If time is tight, keep the short bound and check
+the same IDs after pausing. A timeout alone does not tell you whether the plan succeeded.
+
+Check `operation.state`, `result.status`, `verified`, per-mission GUIDs and stages. Preflight can
 reject before edits. On `partial`, **do not replay**: read `stopped_at`, `detail`, inspect
 the mission and points (including the last attempted name), then correct just the remaining
 work. Earlier edits, including some activations, may persist.
@@ -66,6 +74,10 @@ Use `cmo_mission_execution_get(mission_guid=...)` during a running window. Compa
 - Active, assigned, operating, inside an area and actually on station are different.
   `coverage_basis` distinguishes CMO area tests from a local polygon estimate. Coverage
   is not proof of engagement, continuous presence or meeting the mission objective.
+  A Support mission follows an ordered track, even when it loops. In `cmo_mission_execution_get`,
+  compare `mission.track` (when available) and the remaining unit course with successive
+  positions. `operating_in_area=null` is expected for a track; do not treat it as zero or
+  a reason to reassign units. An operating count can still change.
   If a mission appears stalled, examine timings, dependencies, actual loadouts and readiness,
   not just the acceptance of the initial command.
 
@@ -73,15 +85,38 @@ Use `cmo_mission_execution_get(mission_guid=...)` during a running window. Compa
 
 1. While running, call `cmo_situation_delta()` **before** the action. This records score,
    contacts and the mission list. Use `mission_guids` (up to 8) for detailed progress and
-   members, or `unit_guids` (up to 32) for particular units. A focused mission list cannot
+   members, or `unit_guids` (up to 32) for particular units. Explicit IDs take priority in
+   input order. Additional mission members share the same 32 places, including groups;
+   overlap counts once. A focused mission list cannot
    detect additions outside the selection. Use an unfiltered list for additions/removals.
    Use mission focus at launch, after reassignments and to assess coverage. For frequent
    checks on a few specific units, select their IDs directly. A unit-only watch will not
    discover newly assigned members. Change focus by starting a new baseline.
-2. After the action, pass only `cursor` to `cmo_situation_delta` for one comparison,
+2. After the action, pass `cursor` to `cmo_situation_delta` for one comparison,
    **or** use it with `cmo_watch` while CMO runs. A watch without a cursor establishes a
    fresh baseline. For messages, carry a separate `cmo_message_log_read.next_cursor` from
    before the action, using the exact player side and including unscoped lines.
+
+For a recovery check, start with `{"unit_guids":["LEAD","TANKER"],"include_unit_status":true}`
+and follow with `{"cursor":"CHECKPOINT","include_unit_status":true}`. Use actual GUIDs.
+`unit_status` contains the current rows, including unchanged units, from the same sample as
+`changes`. Match rows by `unit_guid`, not array index. The flag applies only to this call.
+Omit it for changes alone. With no unit or mission focus there are no unit rows.
+
+- `changes` tracks discrete events. An aircraft can move and burn fuel while `changes=[]`.
+  Retain the preceding rows and compare at distinct `time_seconds`; a watch is not a fuel alarm.
+- `omitted_unit_guids` are known IDs beyond this sample's size limit. Query them in a narrower
+  scope. `missing_unit_guids` are attempted but unavailable. Neither establishes a loss.
+  Check `truncated` and `unavailable` too: an entire mission roster may be unavailable.
+  `progress.complete` covers that mission, not every explicit unit in a mixed request.
+
+If you only need a snapshot, `cmo_unit_operational_status_batch` takes up to 20 unit GUIDs
+in input order. Set `include_readiness=true` for sample time and the same `readiness` fields.
+Empty state labels mean unreported (common on groups and facilities). Read
+`ready_time_seconds` with the unit's condition and `airborne_time_seconds` with its operating
+state. In `readiness.fuels` the main and external tanks can share a type. Sum current and
+capacity separately within each type; do not average tank percentages. An empty list means
+no readings, not empty tanks. Use individual combat status for engagement details.
 
 Example `cmo_watch` input after a mission-focused baseline:
 
@@ -97,6 +132,8 @@ Example `cmo_watch` input after a mission-focused baseline:
 
 - Conditions are OR. Use exact event types in the tool schema. Specify a consistent mission
   focus for coverage; select own members for unit events. `guid` narrows object events.
+  `contact_changed` tracks identity labels, type, classification and posture, not motion
+  or damage reports. For observed damage use `cmo_contact_get` and native messages.
   `contains` matches a case-insensitive literal in player/unscoped log text, not a regex.
   Omit `message_cursor` unless conditions include `scenario_message`. Without a native
   cursor, logging starts at the first log read, not at the situation baseline.

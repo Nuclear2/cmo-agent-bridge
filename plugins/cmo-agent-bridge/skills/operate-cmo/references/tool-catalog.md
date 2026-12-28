@@ -101,8 +101,8 @@ See [workflow examples](mission-workflows.md). Use these tools for the verified 
 |---|---|---|
 | `cmo_plan_preview` | Offline, no queue | Checks plan structure, aliases and thresholds; no live validation. |
 | `cmo_plan_apply` | One durable mutation | Same input; creates 1–8 new missions. Can stop partway. Check `result.verified` and per-step results. |
-| `cmo_mission_execution_get` | Live read | Page through actual members. Use `progress`, not raw entries which may include a flight and all its aircraft. |
-| `cmo_situation_delta` | Live read | Reuse the in-memory cursor with the same scope. Establish a fresh baseline after a reload or scope change. |
+| `cmo_mission_execution_get` | Live read | Page through actual members. Use `progress` to avoid double-counting groups. Support reports an ordered `mission.track`, not polygon coverage. |
+| `cmo_situation_delta` | Live read | Reuse the cursor with the same scope. Add `include_unit_status=true` to compare motion and tanks by `unit_guid` even without events. Explicit IDs first; check `omitted_unit_guids`. Restart baseline after reload or scope change. |
 | `cmo_watch` | Bounded live observation | OR of sampled changes. Only explicit `pause_on_match` requests a pause. Use `message_cursor` only with `scenario_message`; it advances past nonmatches. Use `log_replay_cursor` for full-log replay. Check `messages` and `dialog` even if `matched` is empty. |
 
 ## Durable queue tools
@@ -138,9 +138,10 @@ being evaluated. For each current blocker, use `active_barriers[].host_request_s
 owned by an `active` queue row is recovered by the worker and is not itself listed as a barrier;
 host-only evidence, an unexpected queue association, or another incompatible state fails closed.
 
-There is deliberately no MCP tool that guesses an indeterminate outcome. Only for a queue-backed,
-quarantined mutation whose original mutation journal is available, independently verify in CMO
-whether it was applied and use the local CLI with the exact release runtime:
+On an indeterminate result, `error.details.response_reason` may identify the field that failed
+readback. It is diagnostic text, not proof that the change failed or permission to retry.
+For a queue-backed quarantined mutation with its original journal, independently check every
+requested change in CMO. Once the outcome is known, use the local CLI from the same release:
 
 1. Preview only: `cmo-bridge resolve-quarantine --disposition applied` or use `not_applied`.
 2. Check the returned identity, disposition, impact, and confirmation token against the request
@@ -148,8 +149,9 @@ whether it was applied and use the local CLI with the exact release runtime:
 3. Commit with the same disposition and
    `--confirmation-token <preview-token>`.
 
-This Host-only action records the disposition and attestation that it was based on independent
-manual verification, then removes the execution barrier. It does not store the evidence itself,
+Preview and confirmation both need a live handshake with the original scenario. If paused, follow
+the polling and time-control rules before opening a 1x window. Confirmation records the verified
+disposition on the Host and removes the execution barrier. It does not store the evidence itself,
 replay, undo, or otherwise mutate the CMO operation. Never choose a disposition from the queue error
 alone; if the outcome cannot be independently established, leave the barrier unresolved and ask the
 user. A host-only or non-quarantined effectful barrier does not qualify for this resolver: recover or
@@ -166,8 +168,8 @@ Lua-backed reads, `cmo_bridge_status`, and destructive delete preview/confirm us
 contracts rather than this queue. They require the polling event and advancing scenario time.
 Establish a running window before live reads, and recheck after interruption, uncertainty, or
 failure; do not add an explicit UI probe before each small batch within one successful window.
-The runtime pause preflight still applies: verified pause produces `SCENARIO_NOT_ADVANCING` before
-request publication or retry. `cmo_bridge_prepare`, host UI time, native message-log, end-report,
+On `SCENARIO_NOT_ADVANCING`, do not retry. If the UI check was slow, a read-only query may have
+started and been cancelled. `cmo_bridge_prepare`, host UI time, native message-log, end-report,
 and local queue tools are host-side and remain callable while paused.
 
 ## Current read and control tools
@@ -195,8 +197,8 @@ All tools in this section are `CURRENT`. Their information use still depends on 
 | `cmo_unit_catalog` | exactly one side selector; optional type/name filter, page size, opaque cursor | Fast friendly-force index for stable GUID/name/type selection; use first for a large-side assessment |
 | `cmo_unit_overview` | exactly one side selector; optional GUID subset, type/name filter, `page_size` 1..50 (default 40), opaque cursor | Return paged native CMO unit text for Agent assessment; follow `next_cursor`, and treat the text as a content plane rather than a stable mutation schema |
 | `cmo_unit_list` | one side selector, filters, paging | Legacy full structured browse; expensive on large sides, so use only when that projection is explicitly required; adversary use is author or umpire only |
-| `cmo_unit_get` | GUID, or side plus name | Read full detail with current ordered `course`: [] means none, null unknown. Unlike a mission flight plan. |
-| `cmo_unit_operational_status_batch` | 1..20 unique unit GUIDs | Read narrow operational status for selected catalog candidates in one bounded batch |
+| `cmo_unit_get` | GUID, or side plus name | Read current ordered `course`: [] means none, null unknown. Compare to remaining mission flight legs after a diversion. |
+| `cmo_unit_operational_status_batch` | 1..20 unique unit GUIDs | Read motion and mission state in input order. Add `include_readiness=true` for fuel tanks and ready/airborne timers in the same poll. |
 | `cmo_unit_combat_status_get` | unit GUID | Read actual damage, fuel quantities, readiness or airborne time, loadout ID, and engagement state |
 | `cmo_unit_loadout_get` | unit GUID | Read current aircraft loadout and carried weapon quantities |
 | `cmo_unit_inventory_get` | unit GUID | Read sensors, mounts, magazines, cargo, and component or weapon state |
@@ -204,11 +206,11 @@ All tools in this section are `CURRENT`. Their information use still depends on 
 | `cmo_contact_list` | observing side, filters, paging | Browse contacts exactly as one side observes them |
 | `cmo_contact_get` | observing side, contact GUID | Read classification, uncertainty, detections, emissions and BDA. Top-level `age_seconds` is time known; `last_detections[].age_seconds` is time since each detection. |
 | `cmo_contact_weapon_allocations_get` | observing side, contact GUID | Inspect allocations already made against one contact |
-| `cmo_mission_list` | one side selector, class filter, paging | Browse one side's ordinary missions, task pools, and packages |
+| `cmo_mission_list` | one side selector, class/category filters, paging | Detailed settings, 8 per page by default. Follow `next_cursor`. For a quick player-side index use `cmo_situation_get.missions`; for one mission use `cmo_mission_get`. |
 | `cmo_mission_get` | one side selector, mission GUID or name | Read category, parent/children, class, assignments, targets, zones, schedule, AAR, and supported options |
 | `cmo_mission_flight_plan_list` | side GUID, mission GUID | Read mission takeoff/TOT values, generated flights, and their waypoint courses |
 | `cmo_doctrine_get` | side, mission, or unit selector; actual flag | Read explicit or effective projected doctrine and EMCON |
-| `cmo_doctrine_wra_get` | scope, contact or target type, optional weapon | Read returned rules. Empty `entries` does not prove inheritance, permission or prohibition. |
+| `cmo_doctrine_wra_get` | scope, contact or target type, optional weapon | Read returned rules. Do not infer inheritance, permission or prohibition from an empty list or a weapon name alone. |
 | `cmo_special_action_list` | side, paging | List existing player-facing special actions |
 | `cmo_score_get` | side | Read the side's current victory-point score |
 
@@ -224,9 +226,8 @@ arc/damage, director, sensor, doctrine, WRA/ROE, weather, or target-quality cons
 For all CMO-backed synchronous rows in this table, a handshake pulse is not a read window: it
 returns to pause before it returns. If fresh reads are needed from a paused scenario, inspect the
 durable queue, explicitly run at 1x, execute the preselected batch, and restore verified pause and
-the preserved rate in cleanup. A fallback `cmo-bridge invoke` of the same operation obeys this gate
-too: verified pause returns `SCENARIO_NOT_ADVANCING` before publishing the operation or waiting for
-or retrying Lua polling. Never retry that result while still paused.
+the preserved rate in cleanup. A fallback `cmo-bridge invoke` follows the same pause checks.
+Never retry a stopped read while still paused.
 
 In `LIVE_PLAYER`, unit, mission, inventory, doctrine, and score reads apply to the commanded side.
 Read adversaries through `cmo_contact_*` during execution. CMO's battle-loss and expenditure report
@@ -333,7 +334,7 @@ booleans accept only JSON `true`/`false`; numeric fields reject booleans, numeri
 |---|---|
 | Mission transit/station/attack throttle | `FullStop`, `Loiter`, `Cruise`, `Full`, `Flank`, `None`, or codes `0..5` in that order |
 | `cmo_unit_set.throttle` | `FullStop`, `Loiter`, `Cruise`, `Full`, or `Flank`; numeric codes are not accepted by this field |
-| `cmo_unit_set.manual_throttle` | `OFF`, the five unit-throttle names, or codes `0..4` |
+| `cmo_unit_set.manual_throttle` | `OFF`, the five unit-throttle names, or codes `0..4`. For a specific speed use `manual_speed` (knots) instead. |
 | `cmo_unit_add.unit_type` | `Aircraft`, `Ship`, `Sub`, `Facility`, `Satellite`, or `Weapon` |
 | Time-compression code | Strict integers `0..5`; booleans, floats, and numeric strings are rejected |
 | Mission `flight_size` / `group_size` | Strict integers `1`, `2`, `3`, `4`, or `6`; `flight_size` is aircraft per flight |
@@ -350,6 +351,11 @@ booleans accept only JSON `true`/`false`; numeric fields reject booleans, numeri
 | Side awareness | `Blind/-1`, `Normal/0`, `AutoSideID/1`, `AutoSideAndUnitID/2`, `Omniscient/3` |
 | Side proficiency | `Novice/0`, `Cadet/1`, `Regular/2`, `Veteran/3`, `Ace/4` |
 
+For movement, choose one manual control: a throttle preset or a desired speed. When a speed
+override is active, CMO can return that speed in both `manual_speed` and `manual_throttle`.
+Never copy this number back as a throttle code. Check actual `speed` and `throttle` after
+time advances. Use `OFF` to release the override.
+
 The four doctrine/WRA get/set tools share these scope selectors; omit inapplicable keys rather
 than filling them with null or a guessed side:
 
@@ -363,8 +369,13 @@ For example, `cmo_doctrine_get(scope="unit", unit_guid=<resolved GUID>, actual=t
 require a redundant side lookup. A doctrine set additionally needs at least one changed setting.
 Both WRA tools require exactly one of `contact_guid` or `target_type`, including when
 `cmo_doctrine_wra_get(full_wra=true)` is used: that flag requests all settings for the selected
-target, not all target categories. A minimal unit WRA read therefore supplies `scope="unit"`,
-`unit_guid`, and one target selector. WRA set additionally requires `weapon_dbid`,
+target, not all target categories. For a specific weapon, supply its `weapon_dbid` from loadout
+or inventory. Some builds return no entries without it even when an explicit rule exists.
+Check the matching weapon's settings in the completed result. Even with `full_wra=true`,
+CMO can return only a weapon ID and name. Treat a missing setting as unknown; an explicit zero
+is a value. A weapon name alone or an empty list does not confirm a write. Check the selector
+and current track before any further action; do not repeat the write to get a fuller response.
+WRA set requires `weapon_dbid`,
 `weapons_per_salvo`, `shooters_per_salvo`, `firing_range`, and `self_defence_range`.
 
 WRA `target_type` remains data-driven because the table evolves with CMO builds and databases.
@@ -391,10 +402,10 @@ Every tool in this subsection is a durable queued mutation and returns `QueuedOp
 |---|---|---|
 | `cmo_reference_point_add` | side GUID, name, either coordinates or complete relative-anchor fields | Create a fixed point or a fixed/rotating point relative to a unit, contact, or RP; non-idempotent |
 | `cmo_reference_point_update` | side GUID, RP GUID, changed absolute or relative fields | Move, re-anchor, adjust, or clear a relative point; use anchored point sets for moving mission areas |
-| `cmo_unit_set` | unit GUID plus changed movement or identity fields | Set name, speed or the exact unit/manual-throttle enums above, altitude or depth, heading, hold, cavitation, sprint-and-drift, or ordered course |
+| `cmo_unit_set` | unit GUID plus changed movement or identity fields | Set name, speed or throttle, altitude or depth, heading, hold, cavitation, sprint-and-drift, or ordered course. A flight plan can restore its legs; verify after time advances. |
 | `cmo_unit_assign_mission` | unit GUID, mission GUID, escort flag | Assign one unit; use escort only when meaningful |
 | `cmo_unit_unassign_mission` | unit GUID | Remove the current ordinary mission assignment |
-| `cmo_unit_loadout_set` | unit GUID, loadout DBID; optional readying controls | Select an aircraft loadout; parameter-level author restrictions apply below |
+| `cmo_unit_loadout_set` | unit GUID, loadout DBID; optional readying controls | Check stores first. Inspect completed `verified`, actual `loadout_dbid`, weapons and ready time; a mismatch can still reset the timer. Author restrictions below |
 | `cmo_unit_launch` | unit GUID | Submit launch; poll combat status for actual progress |
 | `cmo_unit_rtb` | unit GUID | Submit RTB; poll combat status |
 | `cmo_unit_refuel` | receiver GUID; optional tanker GUID or tanker mission GUID list | Request refueling using one unambiguous tanker selector |
@@ -461,7 +472,7 @@ queue receipt establishes neither field support nor a simulated outcome.
 | `cmo_mission_planner_set` | Side + mission GUID. Patch phase, operation name, priority (0 highest), start offset in seconds, prerequisite mission GUIDs and `and`/`or`, elapsed completion seconds and enable flags. Avoid cycles. A delay alone does not enable a trigger. |
 | `cmo_unit_mission_queue_get` | Read multi-mission permission and ordered assignments by unit GUID. Null is unavailable, not empty. |
 | `cmo_unit_mission_queue_set` | Replace the entire ordered mission GUID list of one unit. Use only same-side IDs; more than one requires `allow_multi_mission=true`. Empty explicitly clears. This is CMO scheduling, distinct from bridge FIFO. |
-| `cmo_mission_flight_waypoint_edit` | Side, mission and flight GUIDs. For `insert_before` or `delete` pass a fresh 1-based `index` and the matching `waypoint_guid`. Insert also takes latitude, longitude and optional name. `refresh` takes no waypoint or position. |
+| `cmo_mission_flight_waypoint_edit` | Side, mission and flight GUIDs. For `insert_before` or `delete` pass a numbered row's fresh 1-based list `index` and matching `waypoint_guid`, without subtracting unnumbered rows. Insert also takes latitude, longitude and optional name. `refresh` takes no waypoint or position. |
 
 Start new packages inactive. Read dependencies and current assignments before replacing them.
 After each change, inspect `verified`, `status` and observed fields, then check again when time

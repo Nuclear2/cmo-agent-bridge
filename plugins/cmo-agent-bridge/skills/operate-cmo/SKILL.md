@@ -70,7 +70,9 @@ Read only the relevant guide, before doing that work:
 4. Read `cmo_scenario_context_get` for the same side before autonomous planning. Extract intent,
    objectives, end state, clock, rules and constraints. Flag stale/missing briefing or conflicts.
    Treat `truncated` sections as samples and `unavailable` as unknown. For large forces start
-   with `cmo_unit_catalog`, filtered `cmo_unit_overview`, then details only for candidates.
+   with `cmo_unit_catalog` and filtered `cmo_unit_overview`. Check current status in
+   batches; [sample common equipment](references/live-operations.md#build-the-operating-picture)
+   rather than repeating inventory and loadout queries across a uniform force.
    Follow `next_cursor` to null for complete lists, even after a short or empty page.
 5. If playing and only polling is known to be mounted, submit `cmo_end_capture_ensure` once in
    this window; verify the receipt and result per [setup](references/setup.md#ensure-the-end-capture-event).
@@ -101,6 +103,11 @@ Read only the relevant guide, before doing that work:
 - List flights before generation. CMO can discard existing courses even when creating none.
   Edit individual waypoints in place. Never supply `replace_flight_guids` without explicit
   authorization to replace the entire current list. Inspect removed IDs as well as new ones.
+- Before diverting an assigned aircraft, match `cmo_unit_get.course` to the remaining legs
+  in `cmo_mission_flight_plan_list`. A unit override can send it back to an earlier leg.
+  For a lasting change to a generated route, edit a future leg of the flight. A point inserted
+  before the aircraft's next waypoint may be skipped. Once time advances, verify the unit's
+  course and movement. If CMO restores the plan, reassess the mission rather than retrying.
 - Prefer mission-level control. On an active Patrol that can investigate or engage under its
   area, mission rules and ROE, let CMO manage contacts and weapon employment. An explicit Strike
   target is a mission input. Before a justified direct override, check current allocations and
@@ -133,6 +140,11 @@ Read only the relevant guide, before doing that work:
 
 - Check a mission with `cmo_mission_execution_get`: assigned, operating and inside the area
   are different. Prefer `progress` over raw assignment entries, which can include groups.
+- For both changes and current positions, fuel tanks and timers, use one focused
+  `cmo_situation_delta(include_unit_status=true)`. For a snapshot alone, use
+  `cmo_unit_operational_status_batch(include_readiness=true)`. Avoid a second poll for the
+  same information. For movement or fuel burn compare samples by `unit_guid` and `time_seconds`,
+  even when `changes=[]`. Check `omitted_unit_guids` for overflow before assuming complete coverage.
 - Before an order or advancing time, establish a focused `cmo_situation_delta` baseline.
   Reuse its cursor to see changes, or pass it to `cmo_watch` for a bounded wait during play.
   Use mission focus to track changing membership and coverage; use a short unit list for

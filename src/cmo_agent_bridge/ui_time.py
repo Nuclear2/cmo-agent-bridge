@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from importlib.resources import as_file, files
@@ -171,14 +172,15 @@ async def _run_process(
     communication = asyncio.create_task(process.communicate())
     try:
         stdout, stderr = await asyncio.wait_for(asyncio.shield(communication), timeout_seconds)
-    except TimeoutError as error:
-        process.kill()
+    except (TimeoutError, asyncio.CancelledError) as error:
+        # The helper can exit between cancellation and kill while its pipes are
+        # still draining. Do not replace the original signal with ProcessLookupError.
+        with suppress(ProcessLookupError):
+            process.kill()
         _stdout, stderr = await communication
+        if isinstance(error, asyncio.CancelledError):
+            raise
         raise UiTimeProcessTimeout(stderr=stderr) from error
-    except asyncio.CancelledError:
-        process.kill()
-        await communication
-        raise
     return UiTimeProcessResult(
         returncode=process.returncode if process.returncode is not None else -1,
         stdout=stdout,

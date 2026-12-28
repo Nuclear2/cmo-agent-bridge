@@ -15,6 +15,7 @@ from cmo_agent_bridge.operations.observations import (
     ObservationResult,
     ObservedMission,
     ObservedUnit,
+    UnitSnapshot,
 )
 from cmo_agent_bridge.operations.planning import Contract
 
@@ -144,6 +145,8 @@ def progress(mission: ObservedMission, sample: ObservationResult) -> MissionProg
         coverage = sum(value is True for value in locations)
         basis = "polygon_estimate" if any(u.in_area is None for u in operating) else "unit_in_area"
     notes: list[str] = []
+    if mission.mission_class == "support":
+        notes.append("Support follows a track. Area coverage does not measure time on station.")
     if groups:
         notes.append("Group containers are listed separately and excluded from member counts.")
     if not complete:
@@ -247,6 +250,7 @@ class SituationDelta(Contract):
     missions_seen: int
     units_seen: int
     groups_seen: int
+    unit_status: list[UnitSnapshot] | None = Field(default=None, exclude_if=lambda v: v is None)
     mission_progress: list[MissionProgress]
     changes: list[Change]
     change_count: int
@@ -254,6 +258,10 @@ class SituationDelta(Contract):
     unavailable: list[str]
     missing_unit_guids: list[str]
     missing_mission_guids: list[str]
+    omitted_unit_guids: list[str] = Field(
+        default_factory=list,
+        description="Known focused IDs outside this sample's page or byte budget, not missing units.",
+    )
 
 
 def compare(old: ObservationResult, new: ObservationResult) -> list[Change]:
@@ -335,8 +343,8 @@ def compare(old: ObservationResult, new: ObservationResult) -> list[Change]:
                 "mission_status_changed",
                 m.guid,
                 m.name,
-                prior.model_dump(exclude={"area"}),
-                m.model_dump(exclude={"area"}),
+                prior.model_dump(exclude={"area", "track"}),
+                m.model_dump(exclude={"area", "track"}),
             )
             if prior.assigned_unit_guids is not None and m.assigned_unit_guids is not None:
                 a, b = progress(prior, old), progress(m, new)
@@ -454,9 +462,21 @@ class Observations:
         *,
         changes: list[Change] | None = None,
         limit: int = 100,
+        include_unit_status: bool = False,
     ) -> SituationDelta:
         if changes is None:
             changes = compare(before, sample) if before else []
+        status = (
+            [UnitSnapshot.from_observed(u) for u in sample.units] if include_unit_status else None
+        )
+        omitted: set[str] = set()
+        if "units" in sample.truncated:
+            omitted.update(scope.unit_guids)
+            for mission in sample.missions:
+                if mission.guid in scope.mission_guids:
+                    omitted.update(mission.assigned_unit_guids or [])
+            omitted.difference_update(u.guid for u in sample.units)
+            omitted.difference_update(sample.missing_unit_guids)
         cursor = uuid4().hex
         self._samples[cursor] = scope, sample
         while len(self._samples) > 32:
@@ -481,6 +501,8 @@ class Observations:
             missions_seen=len(sample.missions),
             units_seen=sum(u.type.casefold() != "group" for u in sample.units),
             groups_seen=sum(u.type.casefold() == "group" for u in sample.units),
+            unit_status=status,
+            omitted_unit_guids=sorted(omitted),
             changes=changes[:limit],
             change_count=len(changes),
             mission_progress=[

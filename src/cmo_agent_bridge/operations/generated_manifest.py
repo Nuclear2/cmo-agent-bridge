@@ -2,7 +2,7 @@
 
 from typing import Final
 
-MANIFEST_SHA256: Final = "f551fa4e9f18c2f52fc10a9aeab8b78b1bccab35c04f19a25b43dbe2db531f2b"
+MANIFEST_SHA256: Final = "073a1d5f4072e57d55445560338ea9c6c9090110eaaee2f9e5bff398a33fdd4e"
 OPERATIONS: Final[tuple[dict[str, object], ...]] = ({'arguments_ast': {'no_extra_fields': True,
                     'properties': {'accept_lineage_id': {'nullable': True, 'type': 'uuid'},
                                    'activation_candidate': {'type': 'uuid'}},
@@ -136,6 +136,7 @@ OPERATIONS: Final[tuple[dict[str, object], ...]] = ({'arguments_ast': {'no_extra
   'wire_result_factory': 'SituationResult'},
  {'arguments_ast': {'no_extra_fields': True,
                     'properties': {'include_contacts': {'type': 'boolean'},
+                                   'include_unit_status': {'type': 'boolean'},
                                    'mission_guids': {'items': {'max_length': 96,
                                                                'min_length': 1,
                                                                'type': 'string'},
@@ -1021,7 +1022,8 @@ OPERATIONS: Final[tuple[dict[str, object], ...]] = ({'arguments_ast': {'no_extra
   'wire_resolver': 'model',
   'wire_result_factory': 'UnitCombatStatusResult'},
  {'arguments_ast': {'no_extra_fields': True,
-                    'properties': {'unit_guids': {'items': {'min_length': 1, 'type': 'string'},
+                    'properties': {'include_readiness': {'type': 'boolean'},
+                                   'unit_guids': {'items': {'min_length': 1, 'type': 'string'},
                                                   'max_items': 20,
                                                   'min_items': 1,
                                                   'type': 'array',
@@ -1564,13 +1566,13 @@ OPERATIONS: Final[tuple[dict[str, object], ...]] = ({'arguments_ast': {'no_extra
   'invariant_ids': [],
   'name': 'unit.loadout.set',
   'public_arguments_model': 'UnitLoadoutSetArgs',
-  'public_result_factory': 'UnitLoadoutResult',
+  'public_result_factory': 'UnitLoadoutSetResult',
   'recovery_factory': 'same',
   'target': 'cmo',
   'trusted_fields': [],
   'wire_arguments_model': 'UnitLoadoutSetArgs',
   'wire_resolver': 'model',
-  'wire_result_factory': 'UnitLoadoutResult'},
+  'wire_result_factory': 'UnitLoadoutSetResult'},
  {'arguments_ast': {'no_extra_fields': True,
                     'properties': {'unit_guid': {'min_length': 1, 'type': 'string'}},
                     'required': ['unit_guid'],

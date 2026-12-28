@@ -3724,10 +3724,10 @@ async def test_unit_add_real_peer_completed_preserves_nonempty_guid_and_terminal
     recovery_schema = command.invocation.recovery_schema
     assert recovery_schema is not None
     assert command.invocation.result_schema.schema_id == (
-        "750a1ce4871451474702b76544845d829827c7494541839fbda0a3de243e28aa"
+        "afbd8181ca142bf7f09db1cd04757456f01af4490785a5a6463debd375eae916"
     )
     assert recovery_schema.schema_id == (
-        "4ef8d8c91ce921a2f4cb8f11f033c21ba77a361f7b8eac5e832e42818bf246db"
+        "6dcc22e11c87301fea6abd31fed7baf2f8155afbc86a978b56735d1f1a0e815f"
     )
     trace: list[str] = []
     peer = _peer(harness, trace=trace)
@@ -3779,10 +3779,10 @@ async def test_dynamic_apply_profile_completed_freezes_effective_mutation_and_ro
     assert command.invocation.contract.base_class is OperationClass.DYNAMIC
     assert command.invocation.effective_class is OperationClass.MUTATION
     assert command.invocation.result_schema.schema_id == (
-        "151c2ef2ef9edba08352026565b48b8e2a735d37a08ef46bec1ca997d887ccd7"
+        "414ace39136eb5ffa4de16982e933902ff509f1cb97108f73b3599f965c7ab81"
     )
     assert recovery_schema.schema_id == (
-        "4db8882c92893fe7e075b844d262aeffc5e1c297642ba2ee36a028efd62b83ec"
+        "1ca062b387b99c944d7cba1a35f4ee6bd7d059fd58eccaf4fc27d1fe55331f46"
     )
     different_step = OPERATION_REGISTRY.resolve_invocation(
         "compat.probe.step",
@@ -3840,10 +3840,10 @@ async def test_trusted_unit_delete_completed_uses_frozen_proof_without_reauthori
     assert command.invocation.contract.base_class is OperationClass.DESTRUCTIVE
     assert command.invocation.effective_class is OperationClass.DESTRUCTIVE
     assert command.invocation.result_schema.schema_id == (
-        "bdd596430119593ab136808f7f110a0436b186c2d1b41be5185109335066ff0d"
+        "ca989055a6c5431bcb74e4867b00d6075db216aa4f5a9566bfbb72ae21ee03f2"
     )
     assert recovery_schema.schema_id == (
-        "465d8c8e31663f53882b905f450b88f6067d168c8735227274ad3d2dd74aba6c"
+        "5f8985f93ebe1fb4af83c3b45251ee05d03d3682b0a9b74a495c445e1f0642b0"
     )
     assert command.invocation.public_arguments.model_dump(mode="json") == {
         "unit_guid": "UNIT-DELETE"
@@ -3978,7 +3978,7 @@ async def test_real_peer_error_without_terminal_proof_is_artifact_first_quaranti
     if response_case == "cmo_lua_error":
         response_code = ErrorCode.CMO_LUA_ERROR
         response_message = "runtime failed after mutation may have started"
-        response_details: dict[str, JsonValue] = {}
+        response_details: dict[str, JsonValue] = {"reason": "setting did not match readback"}
         envelope_overrides: tuple[tuple[str, JsonValue], ...] = ()
     else:
         assert response_case == "manifest_mismatch"
@@ -4024,6 +4024,11 @@ async def test_real_peer_error_without_terminal_proof_is_artifact_first_quaranti
             "request_id": str(command.request_id),
             "reason": "response_without_terminal_settlement",
             "response_code": response_code.value,
+            **(
+                {"response_reason": "setting did not match readback"}
+                if response_case == "cmo_lua_error"
+                else {}
+            ),
         },
     }
     expected_primary_json = _canonical_json(expected_primary_payload).decode("utf-8")
@@ -9091,10 +9096,10 @@ async def test_unit_add_missing_guid_raw_response_is_parser_failure_without_arti
     assert recovery_schema is not None
     assert command.invocation.effective_class is OperationClass.MUTATION
     assert command.invocation.result_schema.schema_id == (
-        "750a1ce4871451474702b76544845d829827c7494541839fbda0a3de243e28aa"
+        "afbd8181ca142bf7f09db1cd04757456f01af4490785a5a6463debd375eae916"
     )
     assert recovery_schema.schema_id == (
-        "4ef8d8c91ce921a2f4cb8f11f033c21ba77a361f7b8eac5e832e42818bf246db"
+        "6dcc22e11c87301fea6abd31fed7baf2f8155afbc86a978b56735d1f1a0e815f"
     )
     expected_error_payload: dict[str, JsonValue] = {
         "code": ErrorCode.PROTOCOL_ERROR.value,

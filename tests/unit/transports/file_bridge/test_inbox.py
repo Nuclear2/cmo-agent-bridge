@@ -1,5 +1,6 @@
 from dataclasses import replace
 import inspect
+import os
 from pathlib import Path
 from uuid import UUID
 
@@ -88,6 +89,31 @@ def test_publish_idle_atomically_replaces_delivery(tmp_path: Path) -> None:
 
     publisher.publish_idle()
 
+    assert paths.inbox.read_bytes() == render_idle_lua()
+    assert set(paths.inbox.parent.iterdir()) == {paths.inbox}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows readers can block file replacement")
+def test_publish_idle_survives_an_open_inbox_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _paths(tmp_path)
+    publisher = InboxPublisher(paths, replace_retry_seconds=1)
+    snapshot = _runtime_snapshot()
+    publisher.publish_delivery(_delivery(snapshot), runtime_snapshot=snapshot)
+    delays: list[float] = []
+    with paths.inbox.open("rb") as reader:
+
+        def finish_poll(delay: float) -> None:
+            delays.append(delay)
+            reader.close()
+
+        monkeypatch.setattr(
+            "cmo_agent_bridge.transports.file_bridge.atomic_io.time.sleep", finish_poll
+        )
+        publisher.publish_idle()
+
+    assert len(delays) == 1
     assert paths.inbox.read_bytes() == render_idle_lua()
     assert set(paths.inbox.parent.iterdir()) == {paths.inbox}
 

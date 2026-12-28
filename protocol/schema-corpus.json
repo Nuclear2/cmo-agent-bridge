@@ -424,6 +424,7 @@
     },
     {
       "caller_arguments": {
+        "include_unit_status": true,
         "mission_guids": [
           "M-1"
         ],
@@ -439,6 +440,7 @@
       "valid": true,
       "wire_arguments": {
         "include_contacts": true,
+        "include_unit_status": true,
         "mission_guids": [
           "M-1"
         ],
@@ -452,6 +454,7 @@
     {
       "caller_arguments": {
         "__unexpected__": true,
+        "include_unit_status": true,
         "mission_guids": [
           "M-1"
         ],
@@ -467,6 +470,7 @@
       "valid": false,
       "wire_arguments": {
         "__unexpected__": true,
+        "include_unit_status": true,
         "mission_guids": [
           "M-1"
         ],
@@ -1678,6 +1682,7 @@
     },
     {
       "caller_arguments": {
+        "include_readiness": true,
         "unit_guids": [
           "UNIT-1",
           "UNIT-2"
@@ -1690,6 +1695,7 @@
       "trusted_enrichment": {},
       "valid": true,
       "wire_arguments": {
+        "include_readiness": true,
         "unit_guids": [
           "UNIT-1",
           "UNIT-2"
@@ -1699,6 +1705,7 @@
     {
       "caller_arguments": {
         "__unexpected__": true,
+        "include_readiness": true,
         "unit_guids": [
           "UNIT-1",
           "UNIT-2"
@@ -1712,6 +1719,7 @@
       "valid": false,
       "wire_arguments": {
         "__unexpected__": true,
+        "include_readiness": true,
         "unit_guids": [
           "UNIT-1",
           "UNIT-2"
@@ -6875,5 +6883,5 @@
       }
     }
   ],
-  "manifest_sha256": "f551fa4e9f18c2f52fc10a9aeab8b78b1bccab35c04f19a25b43dbe2db531f2b"
+  "manifest_sha256": "073a1d5f4072e57d55445560338ea9c6c9090110eaaee2f9e5bff398a33fdd4e"
 }

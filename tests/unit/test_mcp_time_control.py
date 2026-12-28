@@ -728,6 +728,131 @@ async def test_completed_read_wins_and_cleans_up_an_inflight_ui_probe(
 
 
 @pytest.mark.asyncio
+async def test_completed_read_stops_monitor_even_if_probe_consumes_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probing = asyncio.Event()
+
+    class RacingProbe(_FakeUiTimeController):
+        checks = 0
+
+        async def get_state(self) -> UiTimeState:
+            self.checks += 1
+            if self.checks == 2:
+                probing.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError as exc:
+                    # An advisory helper error can replace cancellation at process exit.
+                    raise BridgeError(ErrorCode.STATE_CONFLICT, "helper exited") from exc
+            if self.checks > 2:
+                raise AssertionError("probe restarted after the result was available")
+            return await super().get_state()
+
+    controller = RacingProbe(_ui_state(SimulationRunState.RUNNING, TimeRate.X1))
+    application = _BlockingBridgeApplication()
+    manager, _, _ = _manager(tmp_path, monkeypatch, controller=controller, application=application)
+    monkeypatch.setattr(runtime_module, "_OBSERVATION_RECHECK_SECONDS", 0.01)
+    async with asyncio.timeout(2):
+        reading = asyncio.create_task(manager.execute("observation.get", {}))
+        await probing.wait()
+        application.release.set()
+        assert (await reading).ok
+    assert controller.checks == 2
+    assert application.calls == [("observation.get", {}, None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["live", "paused", "cancelled"])
+async def test_slow_first_probe_neither_delays_lua_nor_leaks_a_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    probe_started, probe_release, probe_done = (asyncio.Event() for _ in range(3))
+
+    class SlowFirstProbe(_FakeUiTimeController):
+        async def get_state(self) -> UiTimeState:
+            assert not probe_started.is_set()
+            probe_started.set()
+            try:
+                await probe_release.wait()
+                return await super().get_state()
+            finally:
+                probe_done.set()
+
+    class BlockingRead(_BlockingBridgeApplication):
+        stopped = asyncio.Event()
+
+        async def execute(
+            self,
+            operation: str,
+            arguments: Mapping[str, JsonValue],
+            *,
+            confirmation_token: str | None = None,
+        ) -> InvocationOutcome:
+            try:
+                return await super().execute(
+                    operation, arguments, confirmation_token=confirmation_token
+                )
+            finally:
+                self.stopped.set()
+
+    controller = SlowFirstProbe(_ui_state(SimulationRunState.PAUSED, TimeRate.X5))
+    app = BlockingRead()
+    manager, _, _ = _manager(tmp_path, monkeypatch, controller=controller, application=app)
+    monkeypatch.setattr(runtime_module, "_READ_PREFLIGHT_SECONDS", 0.01)
+    async with asyncio.timeout(2):
+        task = asyncio.create_task(manager.execute("scenario.get", {}))
+        await probe_started.wait()
+        await app.started.wait()
+        assert not task.done()
+        if first == "live":
+            app.release.set()
+            assert (await task).ok
+            assert app.calls == [("scenario.get", {}, None)]
+        elif first == "paused":
+            probe_release.set()
+            result = await task
+            assert not result.ok and result.error is not None
+            assert result.error["code"] == ErrorCode.SCENARIO_NOT_ADVANCING.value
+            details = cast(dict[str, JsonValue], result.error["details"])
+            assert details["phase"] == "awaiting_read" and details["retry_suppressed"]
+        else:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    assert app.stopped.is_set() and probe_done.is_set()
+    if first != "live":
+        assert not app.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["bridge.status", "unit.set"])
+async def test_slow_probe_never_overlaps_handshake_or_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class SlowProbe(_FakeUiTimeController):
+        async def get_state(self) -> UiTimeState:
+            started.set()
+            await release.wait()
+            return await super().get_state()
+
+    controller = SlowProbe(_ui_state(SimulationRunState.PAUSED, TimeRate.X1))
+    manager, _, app = _manager(tmp_path, monkeypatch, controller=controller)
+    monkeypatch.setattr(runtime_module, "_READ_PREFLIGHT_SECONDS", 0.0)
+    async with asyncio.timeout(2):
+        task = asyncio.create_task(manager.execute(op, {}))
+        await started.wait()
+        await asyncio.sleep(0.02)
+        assert not app.calls and not task.done()
+        release.set()
+        outcome = await task
+        assert outcome.error and outcome.error["code"] == ErrorCode.SCENARIO_NOT_ADVANCING.value
+    assert not app.calls
+
+
+@pytest.mark.asyncio
 async def test_no_inflight_monitor_for_effectful_operation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

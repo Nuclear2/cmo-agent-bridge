@@ -165,6 +165,30 @@ def test_atomic_replace_propagates_non_sharing_error_immediately(
     assert not Path(replace.call_args.args[0]).exists()
 
 
+@pytest.mark.parametrize(("budget", "attempts"), [(0.0, 1), (1.0, 4)])
+def test_inbox_replace_preserves_persistent_denial_and_retry_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: float, attempts: int
+) -> None:
+    target = tmp_path / "request.lua"
+    target.write_bytes(b"old")
+    denied = PermissionError("denied")
+    denied.winerror = 5
+    replace = Mock(side_effect=denied)
+    sleep = Mock()
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr("cmo_agent_bridge.transports.file_bridge.atomic_io.time.sleep", sleep)
+
+    with pytest.raises(PermissionError) as caught:
+        atomic_replace_bytes(target, b"new", retry_seconds=budget, retry_access_denied=True)
+
+    assert caught.value is denied
+    assert replace.call_count == attempts
+    assert sleep.call_count == attempts - 1
+    assert len({call.args[0] for call in replace.call_args_list}) == 1
+    assert target.read_bytes() == b"old"
+    assert list(tmp_path.iterdir()) == [target]
+
+
 def test_atomic_replace_cleans_exact_temp_after_fsync_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

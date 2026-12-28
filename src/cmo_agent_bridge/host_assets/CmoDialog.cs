@@ -16,6 +16,7 @@ public sealed class CmoDialog
     public int message_count;
     public string[] messages;
     private IntPtr window;
+    private string documentId;
     private bool previous, next;
     private IntPtr toolbar, okButton;
 
@@ -36,7 +37,7 @@ public sealed class CmoDialog
 
     // UIA Invoke on a WinForms ToolStrip can activate the owner. Ask the
     // verified toolbar's accessibility provider to perform its command directly.
-    private void PageButton(int pid, string name)
+    private void ToolbarButton(int pid, string name)
     {
         var bar = Accessible(toolbar, pid);
         for (int i = 1; i <= bar.accChildCount; i++) {
@@ -47,7 +48,7 @@ public sealed class CmoDialog
                 return;
             }
         }
-        throw new InvalidOperationException("Could not verify CMO page button.");
+        throw new InvalidOperationException("Could not verify CMO message toolbar button.");
     }
 
     private delegate bool EnumProc(IntPtr hwnd, IntPtr param);
@@ -76,13 +77,18 @@ public sealed class CmoDialog
 
     // A message uses a WebView child process. Only get the document under the
     // selected game's own WebBrowser1. Never search content for action buttons.
-    private static string MessageText(AutomationElement root, int pid)
+    private string MessageText(AutomationElement root, int pid)
     {
         var browser = Unique(root, TreeScope.Children, AutomationElement.ControlTypeProperty, ControlType.Pane);
         if (browser == null || browser.Current.ProcessId != pid) return null;
         var doc = Unique(browser, TreeScope.Descendants, AutomationElement.ControlTypeProperty, ControlType.Document);
         object pattern;
         if (doc == null || !doc.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) return null;
+        if (message_count > 1) {
+            var runtimeId = doc.GetRuntimeId();
+            if (runtimeId != null && runtimeId.Length > 0)
+                documentId = String.Join(":", runtimeId);
+        }
         string value = ((TextPattern)pattern).DocumentRange.GetText(16001);
         return String.IsNullOrWhiteSpace(value) || value.Length > 16000 ? null : value.Trim();
     }
@@ -166,21 +172,52 @@ public sealed class CmoDialog
         using (var hash = SHA256.Create()) {
             string key = String.Join("\n", pid, startMs, handle, row.type, row.title, row.text,
                 row.allowed_action, row.previous, row.next);
+            if (row.documentId != null) key += "\n" + row.documentId;
             row.id = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(key))).Replace("-", "").ToLowerInvariant();
         }
         return row;
     }
 
+    private bool DocumentChanged(CmoDialog page)
+    {
+        return documentId != null && page.documentId != null && documentId != page.documentId;
+    }
+
+    private bool PageAdvanced(CmoDialog page, bool forward)
+    {
+        // The WebView replaces its document even between identical middle pages.
+        // A provider without runtime IDs can still show a text or endpoint change.
+        return page.allowed_action == "read_all_and_close" &&
+            (forward ? next && page.previous : previous && page.next) &&
+            (page.text != text || DocumentChanged(page) || page.previous != previous || page.next != next);
+    }
+
     private CmoDialog TurnPage(int pid, long startMs, string button)
     {
-        PageButton(pid, button);
+        ToolbarButton(pid, button);
         var timer = Stopwatch.StartNew();
+        CmoDialog prior = null;
         do {
             Thread.Sleep(50);
-            var page = Inspect(pid, startMs);
+            CmoDialog page;
+            try { page = Inspect(pid, startMs); }
+            catch (ElementNotAvailableException) {
+                if (timer.ElapsedMilliseconds >= 900) break;
+                prior = null;
+                continue;
+            }
             if (page == null || page.window != window || title != page.title) break;
-            if (page.allowed_action != null && page.text != text) return page;
-        } while (timer.ElapsedMilliseconds < 900);
+            // The toolbar can move before the WebView updates. Require a stable
+            // replacement document or wait out the full budget for a button-only change.
+            bool expired = timer.ElapsedMilliseconds >= 900;
+            if (PageAdvanced(page, button == "Next")) {
+                if (page.text != text) return page;
+                if ((DocumentChanged(page) || expired) && prior != null && prior.id == page.id)
+                    return page;
+            }
+            if (expired) break;
+            prior = page;
+        } while (true);
         throw new InvalidOperationException("Could not verify a new CMO message page. Left open.");
     }
 
@@ -209,8 +246,9 @@ public sealed class CmoDialog
                     throw new InvalidOperationException("CMO messages changed while being read. Left open.");
             }
             current.messages = pages.ToArray();
-            var form = AutomationElement.FromHandle(current.window);
-            ((WindowPattern)form.GetCurrentPattern(WindowPattern.Pattern)).Close();
+            // A generic window close can be ignored after navigation. Use the
+            // verified message toolbar's Close action, never Close + Resume.
+            page.ToolbarButton(pid, "Close");
         } else {
             var ok = Accessible(current.okButton, pid);
             if (!String.Equals(ok.get_accName(0), "OK", StringComparison.OrdinalIgnoreCase))

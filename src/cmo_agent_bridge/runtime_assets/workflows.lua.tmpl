@@ -199,8 +199,8 @@ function BRIDGE.apply_plan(args, ctx)
 end
 
 -- Observe only the player side, and deep-read only selected units or mission members.
-local function area_of(rps, guids)
-    if not has(guids) or #guids < 3 then return Json.null end
+local function coordinates_of(rps, guids, minimum)
+    if not has(guids) or #guids < minimum then return Json.null end
     local coordinates = Json.array()
     for _, guid in ipairs(guids) do
         local point = rps[guid]
@@ -232,13 +232,20 @@ local function mission_summary(mission, side, point_index, assigned)
         row.takeoff_time = nullable_text(safe_get(mission,{"TakeOffTime","takeOffTime","takeofftime","TakeoffTime"}))
         row.time_on_target = nullable_text(safe_get(mission,
             {"TimeOnTargetStation","timeOnTargetStation","timeontargetstation","TimeOnTarget"}))
-        row.area = area_of(point_index.by_id,m.reference_point_guids)
+        -- Support "Zone" is an ordered track, even for a continuous loop.
+        -- Never close it into a polygon for either inArea or host estimation.
+        if row.mission_class == "support" then
+            row.track = coordinates_of(point_index.by_id,m.reference_point_guids,1)
+            row.area = Json.null
+            return row
+        end
+        row.area = coordinates_of(point_index.by_id,m.reference_point_guids,3)
         return row, m.reference_point_guids
     end
     return row
 end
 
-local function unit_summary(guid, areas)
+local function unit_summary(guid, areas, include_status)
     local unit = read_unit_by_guid(guid,"Observation")
     assert(object_guid(unit)==guid,"Unit identity changed")
     local mission = UnitRead.exact_get(unit,"mission")
@@ -251,7 +258,7 @@ local function unit_summary(guid, areas)
         local ok, answer = pcall(function() return unit:inArea(area) end)
         if ok and type(answer) == "boolean" then inside = answer end
     end
-    return Json.object({
+    local row = Json.object({
         guid=guid, name=object_name(unit), type=text_or(UnitRead.exact_get(unit,"type"),""),
         mission_guid=mission_guid, group_guid=normalized_object_reference(UnitRead.exact_get(unit,"group")),
         operating=nullable_boolean(safe_get(unit,{"isOperating","isoperating"})),
@@ -261,10 +268,17 @@ local function unit_summary(guid, areas)
         fuel_state=nullable_text(safe_get(unit,{"fuelstate"})),
         latitude=nullable_number(safe_get(unit,{"latitude"})),
         longitude=nullable_number(safe_get(unit,{"longitude"})),
-        ready_seconds=nullable_number(safe_get(unit,{"readytime_v"})),
         damage_points=damage.dp or Json.null, damage_percent=damage.dp_percent_now or Json.null,
         fires=damage.fires or Json.null, flood=damage.flood or Json.null, in_area=inside,
     })
+    if include_status then
+        row.status = Json.object({readiness=UnitRead.readiness(unit)})
+        UnitRead.add_motion(row.status,unit,mission)
+        row.ready_seconds = row.status.readiness.ready_time_seconds
+    else
+        row.ready_seconds = nullable_number(safe_get(unit,{"readytime_v"}))
+    end
+    return row
 end
 
 function BRIDGE.observe(args, scenario, lineage, run_id)
@@ -294,12 +308,16 @@ function BRIDGE.observe(args, scenario, lineage, run_id)
     if scored and tonumber(score) then result.score = integer_or(score,0)
     else mark(result.unavailable,"score") end
     local requested, areas = {}, {}
-    for _, guid in ipairs(args.unit_guids) do requested[guid] = true end
+    -- Reuse unused mission/contact space for optional per-tank rows without
+    -- raising the existing 14k + 19k + 21k combined section budget.
+    local remaining = 54000
     local function budget(section, maximum)
         local used = 0
         return function(row)
-            used = used + #Json.encode(row)+1
+            local size = #Json.encode(row)+1
+            used = used + size
             if used > maximum then mark(result.truncated,section); return false end
+            remaining = remaining - size
             table.insert(result[section],row)
             return true
         end
@@ -366,19 +384,26 @@ function BRIDGE.observe(args, scenario, lineage, run_id)
             end
         else mark(result.unavailable,"contacts") end
     end
-    local ids = {}
-    for guid in pairs(requested) do table.insert(ids,guid) end
-    table.sort(ids)
+    -- Explicit focus wins over incidental members of a large mission. Use the
+    -- same order in a baseline, a comparison and a watch, even when truncated.
+    local ids, members = {}, {}
+    for _, guid in ipairs(args.unit_guids) do
+        ids[#ids+1] = guid
+        requested[guid] = nil
+    end
+    for guid in pairs(requested) do members[#members+1] = guid end
+    table.sort(members)
+    for _, guid in ipairs(members) do ids[#ids+1] = guid end
     result.unit_count = #ids
     if #ids > 0 then
         local own = by_guid(safe_get(side,{"units","Units"}))
-        local append_unit = budget("units",21000)
+        local append_unit = budget("units",args.include_unit_status and remaining or 21000)
         local offset, page = args.unit_offset, args.unit_limit
         for n=offset+1,#ids do
             local guid = ids[n]
             if n > offset + page then result.next_unit_offset=n-1; break end
             local ok, row = false,nil
-            if own[guid] then ok, row = pcall(unit_summary,guid,areas) end
+            if own[guid] then ok, row = pcall(unit_summary,guid,areas,args.include_unit_status) end
             if not ok then
                 table.insert(result.missing_unit_guids,guid)
                 mark(result.unavailable,"units")

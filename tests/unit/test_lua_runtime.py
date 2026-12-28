@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import struct
 from dataclasses import dataclass
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -27,6 +28,7 @@ LINEAGE_ID = UUID("11111111-1111-4111-8111-111111111111")
 @dataclass(frozen=True, slots=True)
 class _LuaRun:
     result: JsonValue
+    settlement: str | None
     export_side: str
     export_units: tuple[str, ...]
     score_sides: tuple[str, ...]
@@ -999,6 +1001,7 @@ def _run_lua(
             "add_mission": [],
             "get_mission": [],
             "get_missions": [],
+            "mission_field": [],
             "set_mission": [],
             "delete_mission": [],
             "assign_target": [],
@@ -1054,6 +1057,9 @@ def _run_lua(
     def capture_call(name: str, value: object) -> None:
         calls = cast(dict[str, list[object]], captured["api_calls"])
         calls[name].append(value)
+
+    def record_mission_read(guid: str, key: str) -> None:
+        capture_call("mission_field", (guid, key))
 
     def table_dict(value: Any) -> dict[str, object]:
         return {str(key): item for key, item in value.items()}
@@ -2666,6 +2672,7 @@ def _run_lua(
 
     globals_.ScenEdit_ExportInst = export_inst
     if fixture_script:
+        globals_.record_mission_read = record_mission_read
         lua.execute(fixture_script)
     globals_.CMO_AGENT_BRIDGE_DELIVERY = lua.table_from(
         {
@@ -2717,6 +2724,7 @@ def _run_lua(
         payload = cast(JsonValue, accepted.error.model_dump(mode="json"))
     return _LuaRun(
         result=payload,
+        settlement=accepted.settlement.state if accepted.settlement is not None else None,
         export_side=cast(str, captured["side"]),
         export_units=cast(tuple[str, ...], captured["units"]),
         score_sides=tuple(cast(list[str], captured["score_sides"])),
@@ -2982,6 +2990,53 @@ def test_observation_limits_deep_reads_to_selected_player_units() -> None:
     assert result["time_seconds"] == 1768478400
 
 
+@pytest.mark.parametrize(
+    ("kind", "point_count"), [("support", 2), ("support", 4), ("patrol", 4), ("mine_clearing", 4)]
+)
+def test_observation_support_track_is_not_a_coverage_polygon(kind: str, point_count: int) -> None:
+    guid = "MISSION-BLUE-1" if kind == "patrol" else "MISSION-EXTRA"
+    run = _run_lua(
+        "observation.get",
+        {"mission_guids": [guid], "include_unit_status": True},
+        extra_mission_class=None if kind == "patrol" else kind,
+        fixture_script=f'local id, count = "{guid}", {point_count}\n'
+        + """
+        local blue = VP_GetSides()[2]
+        blue.rps = {
+            {guid="A",name="A",latitude=10,longitude=20},
+            {guid="B",name="B",latitude=11,longitude=20},
+            {guid="C",name="C",latitude=11,longitude=21},
+            {guid="D",name="D",latitude=10,longitude=21}
+        }
+        local mission = ScenEdit_GetMission("SIDE-BLUE",id)
+        local points = {"D","A","B","C"}
+        while #points > count do table.remove(points) end
+        local details = mission.supportmission or mission.patrolmission or mission.mineclearmission
+        details.Zone, details.PatrolZone, details.LoopType = points, points, 0
+        mission.unitlist = {"UNIT-BLUE-1"}
+        local get = ScenEdit_GetUnit
+        ScenEdit_GetUnit = function(selector)
+            local u = get(selector)
+            u.mission = mission
+            function u:inArea(area)
+                return #area == 4
+            end
+            return u
+        end
+        """,
+    )
+    data = cast(dict[str, Any], run.result)
+    mission, unit = data["missions"][0], data["units"][0]
+    points = [[10, 21], [10, 20], [11, 20], [11, 21]][:point_count]
+    assert mission["mission_class"] == kind
+    if kind == "support":
+        assert mission["area"] is None and mission["track"] == points
+        assert unit["in_area"] is None
+    else:
+        assert mission["area"] == points and "track" not in mission
+        assert unit["in_area"] is True
+
+
 def test_multi_mission_observation_reuses_one_list_without_changing_the_rows() -> None:
     ids = ["MISSION-BLUE-0", "MISSION-BLUE-1", "MISSION-BLUE-2"]
     run = _run_lua("observation.get", {"mission_guids": ids})
@@ -2996,6 +3051,21 @@ def test_multi_mission_observation_reuses_one_list_without_changing_the_rows() -
     assert result["missions"][1]["minimum_aircraft_required"] == 2
     assert result["missions"][1]["on_station"] == 1
     assert len(run.api_calls["get_unit"]) == 1
+
+
+def test_incomplete_support_track_does_not_link_across_a_missing_point() -> None:
+    run = _run_lua(
+        "observation.get",
+        {"mission_guids": ["MISSION-EXTRA"]},
+        extra_mission_class="support",
+        fixture_script="""
+        local m = ScenEdit_GetMission("SIDE-BLUE", "MISSION-EXTRA")
+        m.supportmission.Zone = {"RP-1", "MISSING", "RP-2"}
+        """,
+    )
+    data = cast(dict[str, Any], run.result)
+    assert data["missions"][0].get("track") is None
+    assert data["missions"][0]["area"] is None
 
 
 def test_multi_mission_observation_falls_back_only_for_thin_or_missing_wrappers() -> None:
@@ -3028,6 +3098,99 @@ def test_observation_baseline_does_not_scan_unit_wrappers() -> None:
     sample = cast(dict[str, Any], focused.result)
     assert not sample["truncated"] and len(focused.api_calls["get_unit"]) == 32
     assert [u["guid"] for u in sample["units"]] == selected
+    assert all("status" not in u for u in sample["units"])
+
+
+def test_observation_status_reuses_own_wrappers_and_spare_page_budget() -> None:
+    selected = [f"UNIT-BLUE-{n:04d}" for n in range(32)]
+    run = _run_lua(
+        "observation.get",
+        {"unit_guids": selected, "include_unit_status": True},
+        large_unit_count=425,
+        fixture_script="""
+        local get = ScenEdit_GetUnit
+        ScenEdit_GetUnit = function(selector)
+            local u = get(selector)
+            local tank = {type=2001,name="AviationFuel",current=400,max=800}
+            u.fuels = {tank,tank,tank}
+            return u
+        end
+        """,
+    )
+    sample = cast(dict[str, Any], run.result)
+    assert len(run.api_calls["get_unit"]) == 32
+    assert not sample["truncated"] and not sample["unavailable"]
+    assert [row["guid"] for row in sample["units"]] == selected
+    assert all(len(row["status"]["readiness"]["fuels"]) == 3 for row in sample["units"])
+
+    missing = _run_lua(
+        "observation.get",
+        {"unit_guids": ["UNIT-RED-1", "UNKNOWN"], "include_unit_status": True},
+    )
+    result = cast(dict[str, Any], missing.result)
+    assert result["missing_unit_guids"] == ["UNIT-RED-1", "UNKNOWN"]
+    assert result["units"] == [] and not missing.api_calls.get("get_unit")
+
+
+@pytest.mark.parametrize("include_status", [False, True])
+def test_explicit_unit_precedes_sorted_mission_members_even_on_short_pages(
+    include_status: bool,
+) -> None:
+    # Focus -1 even though -0 sorts first. Overlap with the mission must not add a lookup.
+    run = _run_lua(
+        "observation.get",
+        {
+            "mission_guids": ["MISSION-BLUE-1", "MISSION-BLUE-0"],
+            "unit_guids": ["UNIT-BLUE-1"],
+            "unit_limit": 1,
+            "include_unit_status": include_status,
+        },
+        fixture_script="""
+        local list = ScenEdit_GetMissions
+        ScenEdit_GetMissions = function(side)
+            local all = list(side)
+            for _, mission in ipairs(all) do
+                if mission.guid == "MISSION-BLUE-0" then mission.unitlist = {"UNIT-BLUE-0"} end
+            end
+            return all
+        end
+        """,
+    )
+    sample = cast(dict[str, Any], run.result)
+    assert sample["unit_count"] == 2 and sample["next_unit_offset"] == 1
+    assert sample["truncated"] == ["units"]
+    assert [u["guid"] for u in sample["units"]] == ["UNIT-BLUE-1"]
+    assert len(run.api_calls["get_unit"]) == 1
+
+
+def test_oversized_fuel_rows_do_not_silently_drop_units() -> None:
+    fixture = """
+    local get = ScenEdit_GetUnit
+    ScenEdit_GetUnit = function(selector)
+        local u = get(selector)
+        u.fuels = {{type=1,name=string.rep("X",3000),current=1,max=2}}
+        return u
+    end
+    """
+    ids = [f"UNIT-BLUE-{n:04d}" for n in range(20)]
+    delta = _run_lua(
+        "observation.get",
+        {"unit_guids": ids, "include_unit_status": True},
+        large_unit_count=20,
+        fixture_script=fixture,
+    )
+    sample = cast(dict[str, Any], delta.result)
+    assert sample["truncated"] == ["units"]
+    assert 0 < sample["next_unit_offset"] == len(sample["units"]) < len(ids)
+    assert sample["missing_unit_guids"] == []
+    batch = _run_lua(
+        "unit.operational_status.batch",
+        {"unit_guids": ids, "include_readiness": True},
+        large_unit_count=20,
+        fixture_script=fixture,
+        expect_ok=False,
+    )
+    assert "request fewer units" in json.dumps(batch.result)
 
 
 def test_situation_uses_one_player_and_bounded_lists() -> None:
@@ -3179,21 +3342,25 @@ def test_planner_checks_dependencies_before_applying_any_change(parent: str, mes
 _FLIGHT = (
     _PLANNER
     + """
-local f={guid="F",course={{guid="P"},{guid="Q"},{guid="R"}}}
+local f={guid="F",course={
+    {guid="P", Description="1",TypeOf="TakeOff"},
+    {guid="Q", description="2",TypeOf="HoldStart"},
+    {guid="R", description="3",TypeOf="HoldEnd"}
+}}
 a.flightlist={f}
 function f:insertWaypoint(i,point)
-    assert(i==1)
+    assert(i==2)
     point.guid="NEW"
-    table.insert(self.course,i+1,point)
+    table.insert(self.course,i,point)
 end
-function f:deleteWaypoint(i) assert(i==1); table.remove(self.course,i+1) end
+function f:deleteWaypoint(i) assert(i==2); table.remove(self.course,i) end
 function f:refreshWaypoints() return true end
 """
 )
 
 
 @pytest.mark.parametrize(("action", "count"), [("insert_before", 4), ("delete", 2), ("refresh", 3)])
-def test_waypoint_wrapper_uses_zero_based_methods_and_one_based_course(
+def test_waypoint_edit_uses_the_numbered_position_on_a_contiguous_route(
     action: str, count: int
 ) -> None:
     args: dict[str, object] = dict(
@@ -3208,6 +3375,149 @@ def test_waypoint_wrapper_uses_zero_based_methods_and_one_based_course(
     assert result["previous_count"] == 3 and result["current_count"] == count
     assert result["verified"] == (action != "refresh")
     assert result["status"] == ("accepted" if action == "refresh" else "verified")
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("error('stop here')", "stop here"),
+        ("return 'cannot insert here'", "cannot insert here"),
+        ("return false", "returned false"),
+        ("return nil", "count unchanged"),
+        ("self.course=nil", "readback unavailable"),
+        ("table.insert(self.course, point)", "did not match"),
+    ],
+)
+def test_waypoint_edit_reports_why_the_change_could_not_be_verified(
+    body: str, expected: str
+) -> None:
+    run = _run_lua(
+        "mission.flight_waypoint.edit",
+        dict(
+            side_guid="SIDE-BLUE",
+            mission_guid="A",
+            flight_guid="F",
+            action="insert_before",
+            index=2,
+            waypoint_guid="Q",
+            latitude=2.2,
+            longitude=1.3,
+        ),
+        fixture_script=_FLIGHT + f"\nfunction f:insertWaypoint(i,point) {body} end",
+    )
+    result = cast(dict[str, Any], run.result)
+    assert not result["verified"] and result["status"] == "unverified"
+    assert expected in result["detail"] and "Relist" in result["detail"]
+
+
+@pytest.mark.parametrize("action", ["insert_before", "delete"])
+@pytest.mark.parametrize("markers", [1, 2])
+def test_waypoint_edit_skips_unnumbered_rows_but_verifies_the_whole_route(
+    action: str, markers: int
+) -> None:
+    script = (
+        _FLIGHT
+        + f"""
+    for i=1,{markers} do
+        table.insert(f.course, 2, {{guid="M"..i, description="-",TypeOf="WeaponTarget"}})
+    end
+    function f:insertWaypoint(i,point)
+        assert(i==2)
+        point.guid="NEW"
+        table.insert(self.course,i+{markers},point)
+    end
+    function f:deleteWaypoint(i)
+        assert(i==2)
+        table.remove(self.course,i+{markers})
+    end
+    """
+    )
+    args: dict[str, object] = dict(
+        side_guid="SIDE-BLUE",
+        mission_guid="A",
+        flight_guid="F",
+        action=action,
+        index=2 + markers,
+        waypoint_guid="Q",
+    )
+    if action == "insert_before":
+        args.update(latitude=2.2, longitude=1.3)
+    run = _run_lua("mission.flight_waypoint.edit", args, fixture_script=script)
+    assert cast(dict[str, Any], run.result)["verified"] is True
+
+
+@pytest.mark.parametrize("number", ["'-'", "nil", "'3'", "'1'", "'custom'"])
+def test_waypoint_edit_rejects_unnumbered_or_ambiguous_targets_before_execution(
+    number: str,
+) -> None:
+    run = _run_lua(
+        "mission.flight_waypoint.edit",
+        dict(
+            side_guid="SIDE-BLUE",
+            mission_guid="A",
+            flight_guid="F",
+            action="delete",
+            index=2,
+            waypoint_guid="Q",
+        ),
+        fixture_script=_FLIGHT + f"\nf.course[2].description={number}",
+        expect_ok=False,
+    )
+    error = cast(dict[str, Any], run.result)
+    assert "number" in error["details"]["reason"]
+    assert not error["mutation_not_started"]["execute_started"]
+
+
+@pytest.mark.parametrize("action", ["insert_before", "delete"])
+@pytest.mark.parametrize(
+    ("earlier", "target", "expected"),
+    [
+        ('"TerminalPoint"', '"HoldStart"', 26),
+        ("2", '"ManualPlottedCourseWaypoint"', 0),
+        ('"TakeOff"', '"HoldStart"', 2),  # later type 2 must not hide position 2
+        ('"TerminalPoint"', '"PatrolStation"', None),  # type 1 matches row one
+        ('"TerminalPoint"', '"TerminalPoint"', None),
+        ('"unknown"', '"HoldStart"', None),
+    ],
+)
+def test_waypoint_edit_resolves_only_selectors_that_reach_the_requested_guid(
+    action: str, earlier: str, target: str, expected: int | None
+) -> None:
+    script = (
+        _FLIGHT
+        + f"""
+        f.course[1].TypeOf={earlier}
+        f.course[2].TypeOf={target}
+        f.course[3].TypeOf="TerminalPoint"
+        function f:insertWaypoint(i,point)
+            assert(i=={expected if expected is not None else -1})
+            point.guid="NEW"
+            table.insert(self.course,2,point)
+        end
+        function f:deleteWaypoint(i)
+            assert(i=={expected if expected is not None else -1})
+            table.remove(self.course,2)
+        end
+        """
+    )
+    args: dict[str, object] = {
+        "side_guid": "SIDE-BLUE",
+        "mission_guid": "A",
+        "flight_guid": "F",
+        "action": action,
+        "index": 2,
+        "waypoint_guid": "Q",
+    }
+    if action == "insert_before":
+        args.update(latitude=1.25, longitude=2.4)
+    run = _run_lua(
+        "mission.flight_waypoint.edit", args, fixture_script=script, expect_ok=expected is not None
+    )
+    result = cast(dict[str, Any], run.result)
+    if expected is None:
+        assert not result["mutation_not_started"]["execute_started"]
+    else:
+        assert result["verified"] is True
 
 
 def test_waypoint_index_cannot_delete_a_different_point_after_a_refresh() -> None:
@@ -3817,6 +4127,73 @@ def test_lua_unit_operational_status_batch_returns_narrow_input_order() -> None:
     assert len(run.api_calls["get_unit"]) == 2
 
 
+def test_readiness_distinguishes_turnaround_from_unknown_fuel_and_airborne_time() -> None:
+    run = _run_lua(
+        "unit.operational_status.batch",
+        {"unit_guids": ["UNIT-BLUE-1"], "include_readiness": True},
+        fixture_script="""
+        local get = ScenEdit_GetUnit
+        ScenEdit_GetUnit = function(selector)
+            local u = get(selector)
+            u.condition, u.isOperating = "Readying", false
+            u.readytime_v, u.airbornetime_v, u.fuels = 123, nil, {}
+            return u
+        end
+        """,
+    )
+    row = cast(dict[str, Any], run.result)["items"][0]
+    assert row["condition"] == "Readying" and not row["operating"]
+    assert row["readiness"] == {
+        "ready_time_seconds": 123,
+        "airborne_time_seconds": None,
+        "fuels": [],
+    }
+
+
+def test_batch_and_observation_return_the_same_tanks_and_timers_as_detail() -> None:
+    fixture = """
+    local get = ScenEdit_GetUnit
+    ScenEdit_GetUnit = function(selector)
+        local u = get(selector)
+        u.fuels = {{type=2001,name="Main",current=590,max=2360},
+                   {type=2001,name="Drop",current=0,max=910},
+                   {type=2001,name="Drop",current=455,max=910}}
+        return u
+    end
+    """
+    guid = "UNIT-BLUE-1"
+    batch = _run_lua(
+        "unit.operational_status.batch",
+        {"unit_guids": [guid], "include_readiness": True},
+        fixture_script=fixture,
+    )
+    observed = _run_lua(
+        "observation.get",
+        {"mission_guids": ["MISSION-BLUE-1"], "unit_guids": [guid], "include_unit_status": True},
+        fixture_script=fixture,
+    )
+    single = _run_lua("unit.combat_status.get", {"unit_guid": guid}, fixture_script=fixture)
+    item = cast(dict[str, Any], batch.result)["items"][0]
+    row = cast(dict[str, Any], observed.result)["units"][0]
+    detail = cast(dict[str, Any], single.result)
+    assert len(batch.api_calls["get_unit"]) == len(observed.api_calls["get_unit"]) == 1
+    assert (
+        item["readiness"]
+        == row["status"]["readiness"]
+        == {
+            "ready_time_seconds": 0,
+            "airborne_time_seconds": 1200,
+            "fuels": detail["fuels"],
+        }
+    )
+    assert sorted(t["percent"] for t in detail["fuels"]) == [0, 25, 50]
+    assert row["ready_seconds"] == 0
+    assert cast(dict[str, Any], batch.result)["time_seconds"] == 1_768_478_400
+    assert row["mission_guid"] == item["mission_guid"]
+    for key in ("mission_name", "loadout_dbid", "altitude", "speed", "heading"):
+        assert row["status"][key] == item[key]
+
+
 @pytest.mark.parametrize(
     ("location", "reason"),
     [
@@ -4111,7 +4488,64 @@ def test_lua_unit_loadout_set_uses_official_descriptor_and_rereads_actual() -> N
             "ExcludeOptionalWeapons": False,
         },
     )
-    assert cast(dict[str, JsonValue], run.result)["loadout_dbid"] == 777
+    result = cast(dict[str, JsonValue], run.result)
+    assert result["loadout_dbid"] == result["requested_loadout_dbid"] == 777
+    assert result["verified"] is True
+    assert run.settlement == "completed"
+
+
+def test_loadout_set_reports_actual_when_game_accepts_but_selects_another_loadout() -> None:
+    run = _run_lua(
+        "unit.loadout.set",
+        {"unit_guid": "UNIT-BLUE-1", "loadout_dbid": 888},
+        fixture_script="""
+            local original = ScenEdit_SetLoadout
+            ScenEdit_SetLoadout = function(args)
+                original(args)
+                local unit = ScenEdit_GetUnit({ guid = args.unitname })
+                unit.readytime_v = 7200
+                unit.loadoutdbid = 654
+                unit.loadout.dbid = 654
+                unit.loadout.name = "Alternate"
+                return true
+            end
+        """,
+        repeat_dispatches=2,
+    )
+    assert len(run.api_calls["set_loadout"]) == 1
+    assert len(run.api_calls["get_loadout"]) == 1
+    assert run.settlement == "completed"
+    result = cast(dict[str, JsonValue], run.result)
+    assert result["unit_guid"] == "UNIT-BLUE-1"
+    assert result["requested_loadout_dbid"] == 888
+    assert result["loadout_dbid"] == 654
+    assert result["name"] == "Alternate"
+    assert result["ready_time_seconds"] == 7200
+    assert result["verified"] is False
+    assert result["weapons"]
+    assert "ready" in str(result["detail"]).lower()
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "ScenEdit_SetLoadout = function() return false end",
+        "ScenEdit_SetLoadout = function() error('Game error') end",
+        "ScenEdit_GetLoadout = function() return nil end",
+        "ScenEdit_GetLoadout = function() return false end",
+        "ScenEdit_GetLoadout = function() return {dbid=0} end",
+        "ScenEdit_GetUnit = function() return {guid='OTHER-UNIT'} end",
+    ],
+)
+def test_loadout_set_without_reliable_readback_remains_indeterminate(script: str) -> None:
+    run = _run_lua(
+        "unit.loadout.set",
+        {"unit_guid": "UNIT-BLUE-1", "loadout_dbid": 700},
+        fixture_script=script,
+        expect_ok=False,
+    )
+    assert run.settlement is None
+    assert cast(dict[str, JsonValue], run.result)["mutation_not_started"] is None
 
 
 @pytest.mark.parametrize(
@@ -4153,6 +4587,44 @@ def test_lua_unit_refuel_accepts_a_mission_set_and_returns_command_snapshot() ->
     )
     assert cast(dict[str, JsonValue], run.result)["command"] == "refuel"
     assert cast(dict[str, JsonValue], run.result)["accepted"] is True
+
+
+def test_refuel_negative_return_rejects_once_without_claiming_preflight() -> None:
+    run = _run_lua(
+        "unit.refuel",
+        {"unit_guid": "UNIT-BLUE-1", "tanker_guid": "TANKER-1"},
+        fixture_script="""
+            local original = ScenEdit_RefuelUnit
+            ScenEdit_RefuelUnit = function(args)
+                original(args)
+                return "拒绝：条件不满足"
+            end
+        """,
+        repeat_dispatches=2,
+        expect_ok=False,
+    )
+    assert run.api_calls["refuel_unit"] == ({"guid": "UNIT-BLUE-1", "tanker": "TANKER-1"},)
+    error = cast(dict[str, Any], run.result)
+    assert run.settlement == "rejected"
+    assert error["mutation_not_started"] is None
+    assert error["details"] == {
+        "operation": "unit.refuel",
+        "outcome": "command_rejected",
+        "unit_guid": "UNIT-BLUE-1",
+        "reason": "拒绝：条件不满足",
+    }
+
+
+@pytest.mark.parametrize("statement", ["error('拒绝：条件不满足')", "return nil", "return false"])
+def test_refuel_exception_or_unknown_return_does_not_settle(statement: str) -> None:
+    run = _run_lua(
+        "unit.refuel",
+        {"unit_guid": "UNIT-BLUE-1"},
+        fixture_script=f"ScenEdit_RefuelUnit = function() {statement} end",
+        expect_ok=False,
+    )
+    assert run.settlement is None
+    assert cast(dict[str, Any], run.result)["mutation_not_started"] is None
 
 
 def test_lua_unit_engagement_options_get_assesses_all_carried_weapons_once() -> None:
@@ -4398,6 +4870,33 @@ def test_lua_unit_attack_contact_preserves_contact_guid_and_manual_allocation() 
         "firing_at_contact_guids": [],
         "targeted_by_attacker": True,
     }
+
+
+@pytest.mark.parametrize(
+    ("statement", "settlement"),
+    [("return false", "rejected"), ("return nil", None), ("error('false')", None)],
+)
+def test_only_explicit_false_rejects_an_attempted_contact_assignment(
+    statement: str, settlement: str | None
+) -> None:
+    run = _run_lua(
+        "unit.attack_contact",
+        {
+            "side_guid": "SIDE-BLUE",
+            "attacker_unit_guid": "UNIT-BLUE-1",
+            "contact_guid": "CONTACT-BLUE-1",
+            "mode": "auto",
+        },
+        fixture_script=f"ScenEdit_AttackContact = function() {statement} end",
+        expect_ok=False,
+    )
+    error = cast(dict[str, Any], run.result)
+    assert run.settlement == settlement
+    assert error["mutation_not_started"] is None
+    if settlement == "rejected":
+        assert error["details"]["contact_guid"] == "CONTACT-BLUE-1"
+        assert error["details"]["unit_guid"] == "UNIT-BLUE-1"
+        assert error["details"]["outcome"] == "command_rejected"
 
 
 def test_lua_unit_attack_contact_rejects_known_out_of_range_before_mutation() -> None:
@@ -4649,6 +5148,49 @@ def test_lua_mission_list_round_trip_filters_projects_and_pages(
         assert items[0]["on_station"] == 1
         assert items[0]["one_third_rule"] is False
         assert items[0]["loop_type"] == 2
+
+
+def test_mission_paging_hydrates_only_filtered_page_and_skips_details_for_headers() -> None:
+    fixture = """
+    local sample = ScenEdit_GetMissions("SIDE-BLUE")[1]
+    function ScenEdit_GetMissions()
+        local all = {}
+        for i=32,1,-1 do
+            local id = string.format("M%03d",i)
+            local cls = i%2==0 and 2 or 3
+            local m = {guid=id, name=id, type=cls, typeS=cls==2 and "Patrol" or "Support"}
+            if i%3==0 then m.parentTaskPool={guid="POOL"} end
+            setmetatable(m, {__index=function(_,key)
+                if key=="targetlist" or key=="tankerUsage" then record_mission_read(id,key) end
+                return sample[key]
+            end})
+            table.insert(all,m)
+        end
+        return all
+    end
+    """
+    args: dict[str, object] = {
+        "side_guid": "SIDE-BLUE",
+        "mission_class": "patrol",
+        "cursor": "2",
+        "page_size": 1,
+    }
+    page = _run_lua("mission.list", args, fixture_script=fixture)
+    result = cast(dict[str, Any], page.result)
+    assert [row["guid"] for row in result["items"]] == ["M006"]
+    assert result["next_cursor"] == "3"
+    assert set(page.api_calls["mission_field"]) == {("M006", "tankerUsage"), ("M006", "targetlist")}
+    assert len(page.api_calls["mission_field"]) == 2
+    packages = _run_lua("mission.list", {**args, "category": "package"}, fixture_script=fixture)
+    package = cast(dict[str, Any], packages.result)["items"][0]
+    assert package["guid"] == "M018" and package["parent_task_pool_guid"] == "POOL"
+    assert set(packages.api_calls["mission_field"]) == {
+        ("M018", "tankerUsage"),
+        ("M018", "targetlist"),
+    }
+    for patch in ({"fields": ["guid", "name", "mission_class"]}, {"cursor": "16"}):
+        run = _run_lua("mission.list", {**args, **patch}, fixture_script=fixture)
+        assert not run.api_calls["mission_field"]
 
 
 @pytest.mark.parametrize(
@@ -6669,6 +7211,98 @@ def test_lua_mission_update_rejects_unobservable_flight_size_with_diagnostics() 
     assert "ScenEdit_SetMission.return.__mission.FlightSize.value" in reason
 
 
+@pytest.mark.parametrize(
+    ("operation", "mission", "extra", "values"),
+    [
+        (
+            "mission.update",
+            "MISSION-EXTRA",
+            "support",
+            {
+                "transit_altitude_aircraft": ("TransitAltitudeAircraft", 9753.6),
+                "station_altitude_aircraft": ("StationAltitudeAircraft", 10972.8),
+            },
+        ),
+        (
+            "mission.update",
+            "MISSION-BLUE-1",
+            None,
+            {
+                "attack_altitude_aircraft": ("AttackAltitudeAircraft", 34.3),
+                "transit_depth_submarine": ("TransitDepthSubmarine", -52.3),
+                "station_depth_submarine": ("StationDepthSubmarine", -30.48),
+                "attack_depth_submarine": ("AttackDepthSubmarine", -20.7),
+            },
+        ),
+        (
+            "mission.update",
+            "MISSION-BLUE-0",
+            None,
+            {
+                "strike_min_distance_aircraft": ("StrikeMinDistAircraft", 11.1),
+                "strike_max_distance_aircraft": ("StrikeMaxDistAircraft", 99.2),
+                "strike_min_distance_ship": ("StrikeMinDistShip", 0.3),
+                "strike_max_distance_ship": ("StrikeMaxDistShip", 53.6),
+            },
+        ),
+        (
+            "mission.update",
+            "MISSION-EXTRA",
+            "mining",
+            {
+                "mine_spacing_m": ("MinesLaidInterval", 32.6),
+                "set_spacing_m": ("MinesLaidSetInterval", 502.8),
+            },
+        ),
+        (
+            "mission.air_refueling.update",
+            "MISSION-BLUE-1",
+            None,
+            {
+                "fuel_percent_to_start_looking": ("fuelQtyToStartLookingForTanker_airborne", 41.7),
+                "tanker_max_distance_nm": ("tankerMaxDistance_airborne", 123.4),
+            },
+        ),
+    ],
+)
+def test_mission_measurements_accept_single_precision_and_preserve_actuals(
+    operation: str, mission: str, extra: str | None, values: dict[str, tuple[str, float]]
+) -> None:
+    supplied = {key: val for key, (_, val) in values.items()}
+    returned = {
+        field: struct.unpack("f", struct.pack("f", val))[0] for field, val in values.values()
+    }
+    run = _run_lua(
+        operation,
+        {"side_guid": "SIDE-BLUE", "mission_guid": mission, **supplied},
+        extra_mission_class=extra,
+        mission_readback_overrides=returned,
+    )
+    assert len(run.api_calls["set_mission"]) == 1
+    result = cast(dict[str, JsonValue], run.result)
+    for key, (field, value) in values.items():
+        assert returned[field] != value
+        assert result[key] == pytest.approx(returned[field], rel=1e-12)
+
+
+@pytest.mark.parametrize("observed", [9753.6005859375, 9753.60001, 9754, "9753.6", None])
+def test_mission_measurements_reject_other_roundings_and_missing_readback(
+    observed: object,
+) -> None:
+    run = _run_lua(
+        "mission.update",
+        {
+            "side_guid": "SIDE-BLUE",
+            "mission_guid": "MISSION-BLUE-1",
+            "transit_altitude_aircraft": 9753.6,
+        },
+        mission_readback_overrides={"TransitAltitudeAircraft": observed},
+        expect_ok=False,
+    )
+    assert "transit_altitude_aircraft did not match" in str(run.result)
+    assert len(run.api_calls["set_mission"]) == 1
+
+
 def test_lua_mission_update_rejects_conflicting_flight_size_readbacks() -> None:
     run = _run_lua(
         "mission.update",
@@ -6951,13 +7585,36 @@ def test_lua_doctrine_set_uses_official_keys_and_returns_actual_readback() -> No
             {
                 "weapon_control_status_air": "Hold",
                 "use_nuclear_weapons": True,
-                "use_refuel_unrep": "Always_IncludingTankersRefuellingTankers",
+                "use_refuel_unrep": 2,
             },
         ),
     )
     assert result["weapon_control_air"] == "Hold"
     assert result["nuclear_use"] is True
     assert result["refuel_unrep"] == "Always_IncludingTankersRefuellingTankers"
+
+
+@pytest.mark.parametrize(
+    ("requested", "native", "effective"),
+    [
+        ("Always_ExceptTankersRefuellingTankers", 0, "Always_ExceptTankersRefuellingTankers"),
+        ("Never", 1, "Never"),
+        ("Always_IncludingTankersRefuellingTankers", 2, "Always_IncludingTankersRefuellingTankers"),
+        (0, 0, "Always_ExceptTankersRefuellingTankers"),
+        (1, 1, "Never"),
+        (2, 2, "Always_IncludingTankersRefuellingTankers"),
+        ("inherit", "inherit", None),
+    ],
+)
+def test_lua_doctrine_set_sends_refuel_codes_and_preserves_inheritance(
+    requested: str | int, native: str | int, effective: str | None
+) -> None:
+    run = _run_lua(
+        "doctrine.set",
+        {"scope": "unit", "unit_guid": "UNIT-BLUE-1", "refuel_unrep": requested},
+    )
+    assert run.api_calls["set_doctrine"] == (("UNIT-BLUE-1", {"use_refuel_unrep": native}),)
+    assert cast(dict[str, JsonValue], run.result)["refuel_unrep"] == effective
 
 
 @pytest.mark.parametrize(
@@ -7570,6 +8227,97 @@ def test_lua_mission_create_supports_mining_mineclearing_and_cargo(
     assert result["active"] is False
 
 
+@pytest.mark.parametrize(
+    ("requested", "observed", "display"),
+    [
+        ("Hostile", "Hostile: 3", "Hostile: 3"),
+        (3, "Hostile: 3", "Hostile: 3"),
+        ("Unfriendly", "Unfriendly: 2", "Unfriendly: 2"),
+        (0, 0, "0"),
+        ("Hostile", _FakeCmoEnumWrapper("Hostile", 3), "Hostile: 3"),
+        (3, _FakeCmoEnumWrapper("Hostile", 3), "Hostile: 3"),
+    ],
+)
+def test_strike_trigger_preserves_readback_after_compound_update(
+    requested: str | int, observed: object, display: str
+) -> None:
+    run = _run_lua(
+        "mission.update",
+        {
+            "side_guid": "SIDE-BLUE",
+            "mission_guid": "MISSION-BLUE-0",
+            "active": False,
+            "flight_size": 1,
+            "strike_minimum_trigger": requested,
+        },
+        mission_readback_overrides={"StrikeMinimumTrigger": observed},
+    )
+    assert len(run.api_calls["set_mission"]) == 1
+    result = cast(dict[str, JsonValue], run.result)
+    assert result["active"] is False
+    assert result["flight_size"] == 1
+    assert result["strike_minimum_trigger"] == display
+
+
+@pytest.mark.parametrize(
+    ("requested", "observed"),
+    [
+        ("Hostile", "Unfriendly: 2"),
+        (2, "Hostile: 3"),
+        ("Hostile", "Hostile: three"),
+        ("Hostile", None),
+        ("Hostile", _FakeCmoEnumWrapper("Hostile", 3, display="Hostile: 2")),
+    ],
+)
+def test_strike_trigger_requires_consistent_readback(requested: str | int, observed: object) -> None:
+    run = _run_lua(
+        "mission.update",
+        {
+            "side_guid": "SIDE-BLUE",
+            "mission_guid": "MISSION-BLUE-0",
+            "strike_minimum_trigger": requested,
+        },
+        mission_readback_overrides={"StrikeMinimumTrigger": observed},
+        expect_ok=False,
+    )
+    assert len(run.api_calls["set_mission"]) == 1
+    assert "strike_minimum_trigger did not match" in str(run.result)
+
+
+@pytest.mark.parametrize("requested", [1, 2, 3, 4, 6, 8, 12])
+@pytest.mark.parametrize("decorated", [False, True])
+def test_minimum_flights_matches_complete_enum_name(requested: int, decorated: bool) -> None:
+    observed = f"Flight_x{requested}"
+    if decorated:
+        observed += f": {requested}"
+    run = _run_lua(
+        "mission.update",
+        {
+            "side_guid": "SIDE-BLUE",
+            "mission_guid": "MISSION-BLUE-0",
+            "minimum_aircraft_required": requested,
+        },
+        mission_readback_overrides={"StrikeMinAircraftReq": observed},
+    )
+    result = cast(dict[str, JsonValue], run.result)
+    assert result["minimum_aircraft_required"] == requested
+
+
+@pytest.mark.parametrize("observed", ["Flight_x10", "Flight_x100: 100", "NotFlight_x1"])
+def test_minimum_flights_rejects_partial_match(observed: str) -> None:
+    run = _run_lua(
+        "mission.update",
+        {
+            "side_guid": "SIDE-BLUE",
+            "mission_guid": "MISSION-BLUE-0",
+            "minimum_aircraft_required": 1,
+        },
+        mission_readback_overrides={"StrikeMinAircraftReq": observed},
+        expect_ok=False,
+    )
+    assert "minimum_aircraft_required did not match" in str(run.result)
+
+
 def test_lua_mission_update_maps_extended_strike_controls() -> None:
     run = _run_lua(
         "mission.update",
@@ -8058,7 +8806,86 @@ def test_lua_doctrine_wra_get_normalizes_documented_nil_as_empty_result() -> Non
     }
 
 
-def test_lua_doctrine_wra_set_uses_ordered_four_element_array_and_rereads() -> None:
+def test_lua_doctrine_wra_get_reads_header_and_nested_settings() -> None:
+    run = _run_lua(
+        "doctrine.wra.get",
+        {
+            "scope": "side",
+            "side_guid": "SIDE-BLUE",
+            "contact_guid": "CONTACT-BLUE-1",
+            "weapon_dbid": 903,
+            "full_wra": True,
+        },
+        fixture_script="""
+        ScenEdit_GetDoctrineWRA = function()
+            return {LEVEL="SIDE", TARGET_TYPE={value__=3100}, WEAPON_DBID=903,
+                    WEAPON_NAME="Test weapon", WRA={QTY_SALVO=3, SHOOTER_SALVO=0,
+                    FIRING_RANGE="Max", SELF_DEFENCE=-1.0}}
+        end
+        """,
+    )
+    assert run.result == {
+        "scope": "side",
+        "target_guid": "SIDE-BLUE",
+        "level": "SIDE",
+        "target_type": 3100,
+        "entries": [
+            {
+                "weapon_dbid": 903,
+                "weapon_name": "Test weapon",
+                "weapons_per_salvo": 3,
+                "shooters_per_salvo": 0,
+                "firing_range": "Max",
+                "self_defence_range": -1,
+            }
+        ],
+    }
+
+
+def test_lua_doctrine_wra_header_without_settings_does_not_imply_a_rule() -> None:
+    run = _run_lua(
+        "doctrine.wra.get",
+        {
+            "scope": "side",
+            "side_guid": "SIDE-BLUE",
+            "contact_guid": "CONTACT-BLUE-1",
+            "weapon_dbid": 903,
+            "full_wra": True,
+        },
+        fixture_script="""
+        ScenEdit_GetDoctrineWRA = function()
+            return {LEVEL="SIDE", TARGET_TYPE={value__=3100}, WEAPON_DBID=903,
+                    WEAPON_NAME="Test weapon"}
+        end
+        """,
+    )
+    result = cast(dict[str, JsonValue], run.result)
+    assert result["target_type"] == 3100
+    assert result["entries"] == [{"weapon_dbid": 903, "weapon_name": "Test weapon"}]
+
+
+def test_lua_doctrine_wra_get_does_not_treat_positions_as_weapon_ids() -> None:
+    run = _run_lua(
+        "doctrine.wra.get",
+        {"scope": "unit", "unit_guid": "UNIT-BLUE-1", "target_type": 2001},
+        fixture_script="""
+        ScenEdit_GetDoctrineWRA = function()
+            return {WRA_77={QTY_SALVO=1}, wra_42={weapon_name="Test", qty_salvo=2},
+                    [1]={QTY_SALVO=12}, note_7={QTY_SALVO=10}, [3]={WEAPON_DBID=51,
+                    WRA={QTY_SALVO=0}}}
+        end
+        """,
+    )
+    result = cast(dict[str, JsonValue], run.result)
+    entries = cast(list[dict[str, JsonValue]], result["entries"])
+    assert [(e["weapon_dbid"], e["weapons_per_salvo"]) for e in entries] == [
+        (42, 2),
+        (51, 0),
+        (77, 1),
+    ]
+
+
+def test_lua_doctrine_wra_set_uses_ordered_array_and_complete_setter_result() -> None:
     run = _run_lua(
         "doctrine.wra.set",
         {
@@ -8085,12 +8912,43 @@ def test_lua_doctrine_wra_set_uses_ordered_four_element_array_and_rereads() -> N
             ("max", 2, 90, "inherit"),
         ),
     )
+    assert not run.api_calls.get("get_doctrine_wra")
     result = cast(dict[str, JsonValue], run.result)
     entry = cast(list[dict[str, JsonValue]], result["entries"])[0]
     assert entry["weapons_per_salvo"] == "max"
     assert entry["shooters_per_salvo"] == 2
     assert entry["firing_range"] == 90
     assert entry["self_defence_range"] == "inherit"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        "true",
+        "{}",
+        "{WEAPON_DBID=301, WRA={QTY_SALVO=8}}",
+        "{WEAPON_DBID=909, WRA={QTY_SALVO=1, SHOOTER_SALVO=1, FIRING_RANGE=1, SELF_DEFENCE=1}}",
+    ],
+)
+def test_lua_doctrine_wra_set_falls_back_to_one_read_not_an_input_echo(response: str) -> None:
+    run = _run_lua(
+        "doctrine.wra.set",
+        {
+            "scope": "unit",
+            "unit_guid": "UNIT-BLUE-1",
+            "target_type": 2001,
+            "weapon_dbid": 301,
+            "weapons_per_salvo": 3,
+            "shooters_per_salvo": 1,
+            "firing_range": 30,
+            "self_defence_range": "none",
+        },
+        fixture_script=f"ScenEdit_SetDoctrineWRA = function() return {response} end",
+    )
+    assert len(run.api_calls["get_doctrine_wra"]) == 1
+    result = cast(dict[str, Any], run.result)
+    assert result["entries"][0]["weapon_dbid"] == 301
+    assert result["entries"][0]["weapons_per_salvo"] == 2
 
 
 def test_lua_special_action_list_all_sides_omits_script_text() -> None:

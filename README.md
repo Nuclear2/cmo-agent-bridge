@@ -12,7 +12,7 @@
 
 ![CMO Agent Bridge：在 Windows 上连接 Agent 与 Command: Modern Operations](docs/assets/cmo-agent-bridge-cover.png)
 
-[下载 v0.11.1](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.11.1) ·
+[下载 v0.12.0](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.12.0) ·
 [快速上手](docs/quickstart.md) ·
 [各框架安装](docs/frameworks/README.md) ·
 [CMO Lua API](https://commandlua.github.io/)
@@ -34,8 +34,8 @@ ROE、时间限制与胜负标准，再开始态势评估和部署；其他阵�
 单位深读战备、载荷和库存。这样既能看清数百个单位的整体编成，也不会把时间和上下文浪费在无关
 单位的完整字段上。
 
-> **v0.11.1 预览版。** 已在 Windows、CMO Build 1900.27 上用想定副本验证关闭消息后的时控。
-> [查看实测结果和已知限制](docs/validation-0.11.1.md)。
+> **v0.12.0 预览版。** 一次态势查询就能带回多架飞机的余油、整备和升空时间。
+> [查看实测结果和已知限制](docs/validation-0.12.0.md)。
 
 ## 你可以直接这样说
 
@@ -91,7 +91,7 @@ uv --version
 $installer = Join-Path $env:TEMP "install-codex-desktop.ps1"
 Invoke-WebRequest `
   -UseBasicParsing `
-  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.11.1/install-codex-desktop.ps1" `
+  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.12.0/install-codex-desktop.ps1" `
   -OutFile $installer
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
 ```
@@ -143,7 +143,7 @@ OpenCode、Cursor、Qoder 和通用 MCP 客户端的配置见[各框架安装](d
 插件仍固定使用同版本 wheel：
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.11.1/cmo_agent_bridge-0.11.1-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.12.0/cmo_agent_bridge-0.12.0-py3-none-any.whl"
 ```
 
 升级已有安装时，先用旧/当前版本确认 `cmo_queue_status` 中 `queued=0`、`active=0`，并让 worker
@@ -230,7 +230,13 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 
 1. `cmo_unit_catalog` 快速建立 GUID、名称和单位类型目录；
 2. `cmo_unit_overview` 分页读取 CMO 自己生成的原生概览，先看编成、位置和粗略状态；
-3. `cmo_unit_operational_status_batch` 及现有的战备、载荷、库存工具，只深读与当前决策有关的单位。
+3. `cmo_unit_operational_status_batch` 一次查看最多 20 个单位的位置和任务状态。
+   带上 `include_readiness=true`，还可以一起看到各油箱余量、整备和已升空时间。
+
+如果已经在用 `cmo_situation_delta` 跟踪一组飞机或任务，直接加 `include_unit_status=true`
+就能在同一次轮询里拿到当前状态，包括没有发生变化的飞机。这个选项只对本次查询生效。
+一次最多看 32 个对象：先看点名的单位，再看任务的其他成员。没排进这一轮的已知单位会列在
+`omitted_unit_guids` 里。想看航迹或油耗，用单位 ID 对照两次快照；飞机正常飞行时，事件列表可能为空。
 
 旧的 `cmo_unit_list` 仍为兼容保留，但不会再作为大型想定战前评估的默认入口。Lua-backed 读取按顺序
 执行，不并发堆叠；如果某次读取卡住或超时，Agent 会先检查 CMO 是否暂停，再决定使用已有快照、短暂
@@ -255,6 +261,11 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 
 用 `cmo_mission_execution_get` 查看执行进度。比如一支四机编队起飞，CMO 可能同时列出
 4 架飞机和 1 个编队。报告会把编队单列，并区分已分配、已出动、正在区域内的数量。
+支援任务沿航线飞行。对照 `mission.track` 中依次排列的参考点和飞机的实际位置就能看进度；
+这类任务的 `operating_in_area` 为空，不能据此判断无人值守。
+
+给任务机临时改航后，要看它接下来往哪儿飞。飞机有飞行计划时，即使回执里已经是新航点，
+CMO 也可能在推演继续后恢复计划航线。Agent 会对照飞行计划、实际航点和航向来判断改航是否生效。
 
 想知道「刚才发生了什么」，让 Agent 在操作前用 `cmo_situation_delta` 记一个检查点，事后用
 同一个游标比较。想等到出现某种变化再看，则用 `cmo_watch`。它只在这次调用期间采样，默认不会
@@ -322,9 +333,10 @@ CMO 不需要预先切到前台。时间控制使用语义 Windows UI Automation
 
 ### 突然停表时，先看弹窗
 
-`cmo_watch` 和 `cmo_time_get_state` 可以直接返回 `dialog`。如果在等待读取结果时才停表，
-插件会提前返回 `SCENARIO_NOT_ADVANCING`，并把识别到的通知放在 `details.dialog`。
-不必等到 Lua 超时，也不用为了看一条消息先让时间继续走。
+`cmo_watch` 和 `cmo_time_get_state` 可以直接返回 `dialog`。游戏窗口响应慢时，
+插件可以同时等待读取结果和暂停检查。若先确认游戏已暂停，就停止这次读取，返回
+`SCENARIO_NOT_ADVANCING`，并把识别到的通知放在 `details.dialog`。看到
+`phase="awaiting_read"` 说明查询已经开始，先看停表原因，不要重复提交。
 
 在你委托 Agent 推演时，它会先读正文，再用 `cmo_dialog_acknowledge(dialog_id=dialog.id)`
 确认这条通知。多页消息会按顺序返回在 `dialog.messages` 中。**关闭消息不会恢复时间**。
@@ -387,6 +399,7 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 - [安装、升级与卸载](docs/installation.md)
 - [各 Agent 框架配置](docs/frameworks/README.md)
 - [地形采样：单点与批量查询](docs/spatial-queries.md)
+- [0.12.0 实机验证](docs/validation-0.12.0.md)
 - [0.11.1 实机验证](docs/validation-0.11.1.md)
 - [0.11.0 实机验证](docs/validation-0.11.0.md)
 - [0.10.1 实机验证](docs/validation-0.10.1.md)
@@ -399,8 +412,8 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 
 ## 项目状态
 
-- 当前版本：[`v0.11.1 Preview`](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.11.1)
-- 已验证环境：Windows；0.11.1 在 CMO Build 1900.27 测试，历史版本也测试过 Build 1868
+- 当前版本：[`v0.12.0 Preview`](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.12.0)
+- 已验证环境：Windows；0.12.0 在 CMO Build 1900.27 测试，历史版本也测试过 Build 1868
 - Python：3.12，由 `uv` 隔离管理
 - 许可证：[MIT](LICENSE)
 

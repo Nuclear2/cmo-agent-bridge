@@ -677,6 +677,21 @@ def test_unit_operational_read_results_keep_wrapper_details_typed(
     assert isinstance(loadout_result, UnitLoadoutResult)
     assert loadout_result.weapons[0].current == 4
 
+    setting = registry.resolve_invocation(
+        "unit.loadout.set", {"unit_guid": "UNIT-1", "loadout_dbid": 2000}
+    )
+    mismatch = {
+        **loadout_result.model_dump(),
+        "requested_loadout_dbid": 2000,
+        "verified": False,
+        "detail": "Check actual stores before launch",
+    }
+    setting.result_adapter.validate_python(mismatch)
+    with pytest.raises(ValidationError):
+        setting.result_adapter.validate_python({**mismatch, "verified": True})
+    with pytest.raises(ValidationError):
+        loadout.result_adapter.validate_python(mismatch)
+
     engagement = registry.resolve_invocation(
         "unit.engagement_options.get",
         {

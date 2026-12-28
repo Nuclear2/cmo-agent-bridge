@@ -286,6 +286,32 @@ function Assert-ProcessIdentity {
     return $process
 }
 
+function Get-TimeControlRoot {
+    param([Parameter(Mandatory = $true)]$Root)
+
+    # Searching every descendant of a busy map for each button can take seconds.
+    # Use a sibling pair to locate the time strip, not window text or screen layout.
+    Write-Phase "locate_time_controls"
+    $id = [Windows.Automation.AutomationElement]::AutomationIdProperty
+    $combo = [Windows.Automation.PropertyCondition]::new($id, "TimeComboBox")
+    $anchor = $Root.FindFirst([Windows.Automation.TreeScope]::Descendants, $combo)
+    if ($null -ne $anchor) {
+        $parent = [Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($anchor)
+        if ($null -ne $parent -and
+            $parent.Current.ProcessId -eq $ProcessId -and
+            -not [Windows.Automation.Automation]::Compare($Root, $parent)) {
+            $one = [Windows.Automation.PropertyCondition]::new($id, "PlayButtonAt1Time")
+            if ($null -ne $parent.FindFirst([Windows.Automation.TreeScope]::Children, $one)) {
+                Write-Phase "time_controls_scoped"
+                return $parent
+            }
+        }
+    }
+    # Other UI layouts retain the full search and the same uniqueness checks.
+    Write-Phase "time_controls_full"
+    return $Root
+}
+
 function Get-UniqueControl {
     param(
         [Parameter(Mandatory = $true)]
@@ -510,14 +536,16 @@ function Get-WindowContext {
     $window = Resolve-CmoMainWindow -ExpectedHandle $ExpectedHandle
     $handle = $window.handle
     $root = $window.root
+    $controls = Get-TimeControlRoot -Root $root
     $combo = Get-UniqueControl `
-        -Root $root `
+        -Root $controls `
         -AutomationId "TimeComboBox" `
         -ControlType ([Windows.Automation.ControlType]::ComboBox)
-    $runControl = Get-RunControl -Root $root
+    $runControl = Get-RunControl -Root $controls
     return [ordered]@{
         process = $process
         root = $root
+        controls = $controls
         run_control = $runControl
         combo = $combo
         handle = $handle
@@ -738,7 +766,7 @@ function Wait-RunState {
             $observedControl = Get-RunControl -Root $Root -RetryCount 1
             $lastObserved = Get-RunState -RunControl $observedControl
             if ($lastObserved -eq $ExpectedState) {
-                return
+                return $lastObserved
             }
         }
         catch {
@@ -780,7 +808,6 @@ function Ensure-RunState {
     $script:ActionStatus = "possibly_applied"
     Write-Phase ("invoke_run_state:" + $ExpectedState)
     $invoke.Invoke()
-    Wait-RunState -Root $Root -ExpectedState $ExpectedState
 }
 
 function Wait-TimeRate {
@@ -803,7 +830,7 @@ function Wait-TimeRate {
                 -ControlType ([Windows.Automation.ControlType]::ComboBox)
             $lastObserved = Get-RateCode -ComboBox $combo
             if ($lastObserved -eq $ExpectedRateCode) {
-                return
+                return $lastObserved
             }
         }
         catch {
@@ -894,6 +921,9 @@ function Set-TimeRate {
     param(
         [Parameter(Mandatory = $true)]
         [Windows.Automation.AutomationElement]$Root,
+
+        [Parameter(Mandatory = $true)]
+        [Windows.Automation.AutomationElement]$Controls,
 
         [Parameter(Mandatory = $true)]
         [Windows.Automation.AutomationElement]$ComboBox,
@@ -998,8 +1028,11 @@ function Set-TimeRate {
         }
     }
 
-    Write-Phase "verify_rate"
-    Wait-TimeRate -Root $Root -ExpectedRateCode $ExpectedRateCode
+    # On resume the chosen rate must be in effect *before* starting time.
+    if ($Action -eq "resume") {
+        Write-Phase "verify_rate_before_resume"
+        $null = Wait-TimeRate -Root $Controls -ExpectedRateCode $ExpectedRateCode
+    }
 }
 
 function Get-Snapshot {
@@ -1008,8 +1041,27 @@ function Get-Snapshot {
         [hashtable]$Context
     )
 
-    $state = Get-RunState -RunControl $Context.run_control
-    $rate = Get-RateCode -ComboBox $Context.combo
+    # Take one fresh observation after a command. The waiters return the values
+    # they actually read, and retry only observation, never the button action.
+    if ($Action -in @("pause", "resume", "play-1x")) {
+        $expected = if ($Action -eq "pause") { "paused" } else { "running" }
+        $state = Wait-RunState -Root $Context.controls -ExpectedState $expected
+    }
+    elseif ($Action -eq "set-rate") {
+        $state = Get-RunState -RunControl (Get-RunControl -Root $Context.controls)
+    }
+    else {
+        $state = Get-RunState -RunControl $Context.run_control
+    }
+    if ($Action -eq "play-1x") {
+        $rate = Wait-TimeRate -Root $Context.controls -ExpectedRateCode 0
+    }
+    elseif ($Action -in @("resume", "set-rate") -and $RateCode -ge 0) {
+        $rate = Wait-TimeRate -Root $Context.controls -ExpectedRateCode $RateCode
+    }
+    else {
+        $rate = Get-RateCode -ComboBox $Context.combo
+    }
     $multipliers = @(1, 2, 5, 15, 30, 150)
     $observed = Get-CmoProcessIdentity -Process $Context.process
     return [ordered]@{
@@ -1208,8 +1260,11 @@ try {
     $context = Get-WindowContext
     $originalHandle = $context.handle
     # A notice can arrive between the host preflight and this helper process.
-    if ($Action -in @("resume", "play-1x", "set-rate") -and
-        (Get-RunState -RunControl $context.run_control) -eq "paused") {
+    $state = $null
+    if ($Action -in @("resume", "play-1x", "set-rate")) {
+        $state = Get-RunState -RunControl $context.run_control
+    }
+    if ($state -eq "paused") {
         $notice = Read-CmoDialog
         if ($notice) {
             Throw-UiFailure -Code "DIALOG_PENDING" -Message "Inspect the pending CMO dialog first." `
@@ -1219,18 +1274,18 @@ try {
     switch ($Action) {
         "get" { }
         "pause" {
-            Ensure-RunState -Root $context.root -ExpectedState "paused"
+            Ensure-RunState -Root $context.controls -ExpectedState "paused"
         }
         "resume" {
-            $state = Get-RunState -RunControl $context.run_control
             if ($RateCode -ge 0) {
-                Set-TimeRate -Root $context.root -ComboBox $context.combo -ExpectedRateCode $RateCode
+                Set-TimeRate -Root $context.root -Controls $context.controls `
+                    -ComboBox $context.combo -ExpectedRateCode $RateCode
             }
             if ($state -eq "paused") {
                 $script:SafetyPauseRequired = $true
                 $script:RunningTransitionAttempted = $true
             }
-            Ensure-RunState -Root $context.root -ExpectedState "running"
+            Ensure-RunState -Root $context.controls -ExpectedState "running"
         }
         "set-rate" {
             if ($RateCode -lt 0) {
@@ -1238,14 +1293,13 @@ try {
                     -Code "INVALID_ARGUMENT" `
                     -Message "set-rate requires a time rate code."
             }
-            Set-TimeRate -Root $context.root -ComboBox $context.combo -ExpectedRateCode $RateCode
+            Set-TimeRate -Root $context.root -Controls $context.controls `
+                -ComboBox $context.combo -ExpectedRateCode $RateCode
         }
         "play-1x" {
-            $state = Get-RunState -RunControl $context.run_control
-            $rate = Get-RateCode -ComboBox $context.combo
-            if ($state -ne "running" -or $rate -ne 0) {
+            if ($state -ne "running" -or (Get-RateCode -ComboBox $context.combo) -ne 0) {
                 $playAtOne = Get-UniqueControl `
-                    -Root $context.root `
+                    -Root $context.controls `
                     -AutomationId "PlayButtonAt1Time" `
                     -ControlType ([Windows.Automation.ControlType]::Button)
                 $invoke = Get-InvokePattern -Element $playAtOne -AutomationId "PlayButtonAt1Time"
@@ -1254,23 +1308,19 @@ try {
                 $script:ActionStatus = "possibly_applied"
                 Write-Phase "invoke_play_1x"
                 $invoke.Invoke()
-                Wait-RunState -Root $context.root -ExpectedState "running"
-                Wait-TimeRate -Root $context.root -ExpectedRateCode 0
             }
         }
     }
 
     if ($Action -eq "get") {
-        # A read needs no second full control-tree search. Retain the identity check.
         Write-Phase "verify_read_identity"
-        $null = Assert-ProcessIdentity
-        $null = Resolve-CmoMainWindow -ExpectedHandle $originalHandle
-        $verified = $context
     }
     else {
         Write-Phase "verify_action_context"
-        $verified = Get-WindowContext -ExpectedHandle $originalHandle
     }
+    $null = Assert-ProcessIdentity
+    $null = Resolve-CmoMainWindow -ExpectedHandle $originalHandle
+    $verified = $context
     $snapshot = Get-Snapshot -Context $verified
     if ($snapshot.state -eq "paused") {
         $snapshot.dialog = Read-CmoDialog
@@ -1324,9 +1374,10 @@ catch {
         $primaryDetails["safety_pause_attempted"] = $true
         try {
             $recovery = Get-WindowContext -ExpectedHandle $originalHandle
-            Ensure-RunState -Root $recovery.root -ExpectedState "paused"
-            $recoveryVerified = Get-WindowContext -ExpectedHandle $originalHandle
-            $recoveryState = Get-RunState -RunControl $recoveryVerified.run_control
+            Ensure-RunState -Root $recovery.controls -ExpectedState "paused"
+            $recoveryState = Wait-RunState -Root $recovery.controls -ExpectedState "paused"
+            $null = Assert-ProcessIdentity
+            $null = Resolve-CmoMainWindow -ExpectedHandle $originalHandle
             $primaryDetails["safety_pause_verified"] = ($recoveryState -eq "paused")
             if ($recoveryState -eq "paused") {
                 $primaryDetails["dialog"] = Read-CmoDialog

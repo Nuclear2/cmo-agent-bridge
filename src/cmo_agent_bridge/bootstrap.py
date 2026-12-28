@@ -484,21 +484,25 @@ def build_application_runtime(
     database = StateDatabase(paths.sqlite_file)
     database.initialize()
     catalog = ManifestCatalog(ReleaseBinding(snapshot=snapshot, registry=OPERATION_REGISTRY))
-    root_lock = RootLock(
-        paths.lock_file,
-        timeout_seconds=config.request_timeout_seconds,
-    )
-    transport = FileBridgeTransport(
-        paths=paths,
-        root_lock=root_lock,
-        process_inspector=PsutilCmoProcessInspector(),
-        catalog=catalog,
-        database=database,
-        max_journal_bytes=1_048_576,
-        replace_retry_seconds=config.replace_retry_seconds,
-        response_poll_seconds=0.05,
-        cancel_ack_timeout_seconds=config.cancel_ack_timeout_seconds,
-    )
+
+    def new_transport() -> FileBridgeTransport:
+        return FileBridgeTransport(
+            paths=paths,
+            root_lock=RootLock(paths.lock_file, timeout_seconds=config.request_timeout_seconds),
+            process_inspector=PsutilCmoProcessInspector(),
+            catalog=catalog,
+            database=database,
+            max_journal_bytes=1_048_576,
+            replace_retry_seconds=config.replace_retry_seconds,
+            response_poll_seconds=0.05,
+            cancel_ack_timeout_seconds=config.cancel_ack_timeout_seconds,
+        )
+
+    # A queued write can still be in flight when the next MCP read starts.
+    # Each lane needs its own handle to the SAME file lock: sharing a RootLock
+    # instance rejects re-entry instead of waiting for the inbox to be released.
+    transport = new_transport()
+    worker_transport = new_transport()
     wall_clock = SystemWallClock()
     session_store = SessionStore(database)
     sessions = SessionService(
@@ -540,8 +544,8 @@ def build_application_runtime(
         registry=OPERATION_REGISTRY,
         runtime_snapshot=snapshot,
         queue_store=queue_store,
-        transport=transport,
-        ledger=transport.ledger,
+        transport=worker_transport,
+        ledger=worker_transport.ledger,
     )
     return ApplicationRuntime(
         application=application,

@@ -23,6 +23,8 @@ from cmo_agent_bridge.operations.observations import (
     ObservationArgs as ObservationArgs,
     WorkflowId as PlanId,
     ObservationResult as ObservationResult,
+    UnitFuelResult as UnitFuelResult,
+    UnitReadiness,
 )
 from cmo_agent_bridge.operations.planning import (
     MissionPlannerSetArgs as MissionPlannerSetArgs,
@@ -474,7 +476,8 @@ ManualThrottleValue: TypeAlias = Annotated[
     Field(
         description=(
             "CMO manual-throttle setting: FullStop/0, Loiter/1, Cruise/2, "
-            "Full/3, Flank/4, or OFF to disable manual throttle."
+            "Full/3, Flank/4, or OFF to disable manual throttle. Use a preset OR manual_speed, "
+            "not both. A numeric readback may be a speed in knots, not a throttle code."
         )
     ),
 ]
@@ -913,6 +916,7 @@ class UnitCombatStatusArgs(StrictModel):
 
 class UnitOperationalStatusBatchArgs(StrictModel):
     unit_guids: list[NonEmptyStr] = Field(min_length=1, max_length=20)
+    include_readiness: bool = False
 
     @field_validator("unit_guids")
     @classmethod
@@ -2122,14 +2126,6 @@ class UnitDamageResult(StrictModel):
     flood: str | None
 
 
-class UnitFuelResult(StrictModel):
-    type_code: int
-    name: str
-    current: float
-    max: float
-    percent: float | None
-
-
 class UnitCombatStatusResult(StrictModel):
     unit_guid: NonEmptyStr
     operating: bool
@@ -2167,6 +2163,19 @@ class UnitLoadoutResult(StrictModel):
     name: str
     ready_time_seconds: float | None
     weapons: list[UnitLoadoutWeaponResult]
+
+
+class UnitLoadoutSetResult(UnitLoadoutResult):
+    requested_loadout_dbid: int = Field(ge=1)
+    verified: bool
+    detail: NonEmptyStr
+
+    @model_validator(mode="after")
+    def validate_readback(self) -> Self:
+        matched = self.loadout_dbid == self.requested_loadout_dbid
+        if self.loadout_dbid <= 0 or self.verified != matched:
+            raise ValueError("loadout verification must reflect the observed and requested DBIDs")
+        return self
 
 
 EngagementTargetDomain = Literal["air", "surface", "subsurface", "land", "unknown"]
@@ -2269,7 +2278,7 @@ class UnitDetailResult(UnitResult):
     course: list[CourseWaypoint] | None = Field(
         default=None,
         description=(
-            "Current plotted waypoints in traversal order, not a mission flight plan. "
+            "Current waypoints in traversal order. CMO may repopulate them from the flight plan. "
             "An empty list means no plotted course; null means unavailable."
         ),
     )
@@ -2308,10 +2317,12 @@ class UnitOperationalStatusResult(StrictModel):
     mission_guid: str | None
     mission_name: str | None
     loadout_dbid: int | None
+    readiness: UnitReadiness | None = Field(default=None, exclude_if=_exclude_none)
 
 
 class UnitOperationalStatusBatchResult(StrictModel):
     items: list[UnitOperationalStatusResult] = Field(max_length=20)
+    time_seconds: float | None = Field(default=None, exclude_if=_exclude_none)
 
 
 class TerrainPointResult(StrictModel):
@@ -3012,8 +3023,8 @@ class DoctrineWraResult(StrictModel):
     target_type: str | int | None = Field(default=None, exclude_if=_exclude_none)
     entries: list[DoctrineWraEntryResult] = Field(
         description=(
-            "Rules returned for this selector. An empty list does not establish inheritance, "
-            "permission to fire, or a prohibition."
+            "Weapon identities and any settings CMO returned. An empty list or a weapon without "
+            "settings does not establish inheritance, permission to fire, or a prohibition."
         )
     )
 

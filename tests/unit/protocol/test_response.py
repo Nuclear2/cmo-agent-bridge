@@ -1000,6 +1000,35 @@ def test_mutation_error_settles_only_with_exact_not_started_evidence(
     assert isinstance(safe.settlement, RejectedSettlement)
 
 
+def test_confirmed_refusal_requires_matching_operation_receiver_and_reason(
+    expectation: ResponseExpectation,
+) -> None:
+    refuel = replace(
+        expectation,
+        invocation=OPERATION_REGISTRY.resolve_invocation("unit.refuel", {"unit_guid": "UNIT-1"}),
+    )
+    envelope = _error_envelope("CMO_LUA_ERROR")
+    error = cast(dict[str, object], envelope["error"])
+    details = {
+        "operation": "unit.refuel",
+        "outcome": "command_rejected",
+        "unit_guid": "UNIT-1",
+        "reason": "cannot rendezvous",
+    }
+    error["details"] = details
+    assert isinstance(parse_inst_response(_inst(envelope), refuel).settlement, RejectedSettlement)
+    assert parse_inst_response(_inst(envelope), expectation).settlement is None
+    for key, value in (
+        ("unit_guid", "UNIT-2"),
+        ("operation", "unit.launch"),
+        ("outcome", "unknown"),
+        ("reason", ""),
+        ("reason", False),
+    ):
+        error["details"] = {**details, key: value}
+        assert parse_inst_response(_inst(envelope), refuel).settlement is None
+
+
 def test_dynamic_effective_mutation_accepts_exact_not_started_evidence(
     expectation: ResponseExpectation,
 ) -> None:

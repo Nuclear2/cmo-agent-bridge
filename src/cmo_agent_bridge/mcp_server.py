@@ -662,7 +662,19 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         request_ids: Annotated[tuple[UuidValue, ...], Field(strict=False)] = (),
         handshake: bool = False,
         accept_lineage_id: str | None = None,
-        timeout_seconds: Annotated[float, Field(gt=0, le=120)] = 10.0,
+        timeout_seconds: Annotated[
+            float,
+            Field(
+                gt=0,
+                le=120,
+                description=(
+                    "Work wait in real seconds after verified 1x release. The pulse stops on "
+                    "completion. For a large mission plan or a long queue, allow extra time "
+                    "(e.g. 30 s) only if the situation permits. On timeout check the original "
+                    "request IDs; never resubmit them."
+                ),
+            ),
+        ] = 10.0,
     ) -> McpSimulationPulseResult:
         try:
             return await application.simulation_pulse(
@@ -961,7 +973,12 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         ] = None,
         allow_reassignment: Annotated[
             bool,
-            Field(description="Explicitly permit moving currently assigned units off their tasks."),
+            Field(
+                description=(
+                    "Explicitly permit moving assigned units off their tasks. A generated flight "
+                    "may disappear when its last aircraft leaves."
+                )
+            ),
         ] = False,
     ) -> QueuedOperationReceipt:
         args = plan_arguments(side_guid, missions, scenario_guid, allow_reassignment)
@@ -977,7 +994,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
             "resolve after aliases, verify assignments and optional flight generation before "
             "requested activation. Not atomic. Inspect operation.result.verified, missions, "
             "stopped_at and detail even on completed. Never resend a partial batch. "
-            "Check actual execution separately with cmo_mission_execution_get."
+            "For a large paused batch, budget cmo_simulation_pulse.timeout_seconds for the "
+            "whole queue. Check execution separately with cmo_mission_execution_get."
         ),
         annotations=_create_annotations(),
         structured_output=True,
@@ -988,9 +1006,12 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         if not outcome.ok:
             raise bridge_error_from_outcome(outcome, operation="observation.get")
         try:
-            return ObservationResult.model_validate(outcome.result)
+            sample = ObservationResult.model_validate(outcome.result)
         except ValidationError as exc:
             raise _protocol_tool_error("observation.get") from exc
+        if scope.include_unit_status and any(unit.status is None for unit in sample.units):
+            raise _protocol_tool_error("observation.get")
+        return sample
 
     async def mission_execution_get(
         mission_guid: Id,
@@ -1018,7 +1039,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
             "One live poll: mission and assigned unit status, flight count, readiness, "
             "operating members and area presence vs requested on_station. Counts cover this "
             "page only. Follow next_unit_offset. Area presence is not proof of being on duty; "
-            "null is unknown. No auto-launch or pause."
+            "support returns an ordered mission.track, not a polygon. Null area counts mean "
+            "unknown or not applicable. No auto-launch or pause."
         ),
         annotations=_read_only_annotations(),
         structured_output=True,
@@ -1029,10 +1051,27 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         mission_guids: Annotated[list[Id] | None, Field(max_length=8)] = None,
         unit_guids: Annotated[list[Id] | None, Field(max_length=32)] = None,
         limit: Annotated[int, Field(ge=1, le=300)] = 100,
+        include_unit_status: Annotated[
+            bool,
+            Field(
+                strict=True,
+                description=(
+                    "Return current unit_status (including unchanged units, motion, fuel tanks "
+                    "and timers) from this poll. Select units or missions; not inherited by cursors. "
+                    "Compare by unit_guid for movement and fuel trends, not by change_count."
+                ),
+            ),
+        ] = False,
     ) -> SituationDelta:
         try:
             scope, prior = observations.resolve(cursor, mission_guids, unit_guids)
-            return observations.record(scope, prior, await read_sample(scope), limit=limit)
+            # Projection is per call. A cursor (including a watch) retains only the filters.
+            sample = await read_sample(
+                scope.model_copy(update={"include_unit_status": include_unit_status})
+            )
+            return observations.record(
+                scope, prior, sample, limit=limit, include_unit_status=include_unit_status
+            )
         except BridgeError as exc:
             raise _bridge_tool_error(exc) from exc
 
@@ -1043,7 +1082,9 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         description=(
             "First call starts a live baseline. Reuse its cursor with unchanged or omitted filters. "
             "Default: player contacts, score and mission list. Supply mission_guids for mission "
-            "progress and assigned units, unit_guids for specific own units (32 deep reads total). "
+            "progress and assigned units. Explicit unit_guids are sampled first (32 units total). "
+            "Check omitted_unit_guids for overflow. Changes are discrete events, not motion or fuel burn. "
+            "Use include_unit_status=true for a snapshot alongside changes instead of a second batch. "
             "Retains last 32 checkpoints per MCP server. Check truncated/unavailable before "
             "reasoning. A lost contact is not a kill. No continuous recording."
         ),
@@ -1482,11 +1523,21 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
 
     async def unit_operational_status_batch(
         unit_guids: Annotated[list[str], Field(min_length=1, max_length=20)],
+        include_readiness: Annotated[
+            bool,
+            Field(
+                strict=True,
+                description="Add per-unit readiness: fuel tanks, ready and airborne timers in seconds.",
+            ),
+        ] = False,
     ) -> UnitOperationalStatusBatchResult:
+        arguments: dict[str, JsonValue] = {"unit_guids": cast(JsonValue, unit_guids)}
+        if include_readiness:
+            arguments["include_readiness"] = True
         return await _invoke(
             application,
             "unit.operational_status.batch",
-            {"unit_guids": cast(JsonValue, unit_guids)},
+            arguments,
             UnitOperationalStatusBatchResult,
         )
 
@@ -1496,8 +1547,9 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         title="Get CMO unit operational status batch",
         description=(
             "Return a narrow position, readiness, and mission-assignment snapshot for up to 20 "
-            "catalogued unit GUIDs in one CMO request. Use exact detail tools only for units that "
-            "need deeper fuel, damage, inventory, sensor, or loadout inspection."
+            "catalogued unit GUIDs in input order. Use include_readiness=true for fuel and timers "
+            "and sample time_seconds in the same poll. For changes too, use cmo_situation_delta "
+            "with include_unit_status. Empty state labels mean unreported."
         ),
         annotations=_read_only_annotations(),
         structured_output=True,
@@ -1691,14 +1743,30 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         desired_heading: Annotated[float | None, Field(ge=0, le=360)] = None,
         move_to: bool | None = None,
         manual_throttle: ManualThrottleValue | None = None,
-        manual_speed: str | float | None = None,
+        manual_speed: Annotated[
+            str | float | None,
+            Field(
+                description=(
+                    "Desired speed in knots, or OFF to release the override. Use instead of "
+                    "manual_throttle. Verify actual speed after simulation time advances."
+                )
+            ),
+        ] = None,
         manual_altitude: str | float | None = None,
         hold_position: bool | None = None,
         hold_fire: bool | None = None,
         sprint_drift: bool | None = None,
         avoid_cavitation: bool | None = None,
         obey_emcon: bool | None = None,
-        course: list[CourseWaypoint] | None = None,
+        course: Annotated[
+            list[CourseWaypoint] | None,
+            Field(
+                description=(
+                    "Unit waypoints, not a flight-plan edit. CMO can restore a mission route on "
+                    "the next tick. Check cmo_mission_flight_plan_list for assigned aircraft."
+                )
+            ),
+        ] = None,
     ) -> QueuedOperationReceipt:
         return await _invoke(
             application,
@@ -1737,7 +1805,9 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         title="Update CMO unit",
         description=_queued_mutation_description(
             "Update a unit's name, movement or depth state, hold behavior, EMCON obedience, "
-            "cavitation behavior, sprint-and-drift behavior, or plotted course by GUID."
+            "cavitation behavior, sprint-and-drift behavior, or plotted course by GUID. "
+            "For a reroute, verify cmo_unit_get after simulation time advances; an immediate "
+            "readback does not prove the route persists. Do not retry a restored mission route."
         ),
         annotations=_mutation_annotations(),
         structured_output=True,
@@ -1764,7 +1834,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         name="cmo_unit_assign_mission",
         title="Assign CMO unit to mission",
         description=_queued_mutation_description(
-            "Assign one unit to one mission by GUID, optionally as an escort."
+            "Assign one unit to one mission by GUID, optionally as an escort. Check the previous "
+            "mission first: reassigning its last aircraft may remove a generated flight."
         ),
         annotations=_mutation_annotations(),
         structured_output=True,
@@ -1785,7 +1856,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         name="cmo_unit_unassign_mission",
         title="Unassign CMO unit from mission",
         description=_queued_mutation_description(
-            "Remove one unit's current mission assignment by GUID."
+            "Remove one unit's current mission assignment by GUID. A generated flight may "
+            "disappear when its last aircraft leaves."
         ),
         annotations=_mutation_annotations(),
         structured_output=True,
@@ -1815,7 +1887,13 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         unit_loadout_set,
         name="cmo_unit_loadout_set",
         title="Set CMO unit loadout",
-        description=_queued_mutation_description("Change one unit's loadout."),
+        description=_queued_mutation_description(
+            "Change one aircraft's loadout. Check stores and turnaround first: even an "
+            "unavailable loadout can reset ready time. In play omit time_to_ready_minutes "
+            "and keep ignore_magazines=false. Inspect operation.result.verified, "
+            "requested_loadout_dbid, actual loadout_dbid, weapons and ready_time_seconds. "
+            "A mismatch is not a successful rearm. Do not retry unchanged."
+        ),
         annotations=_non_idempotent_mutation_annotations(),
         structured_output=True,
     )
@@ -1889,7 +1967,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         title="Order CMO unit to refuel",
         description=_queued_mutation_description(
             "Submit a refuel command, optionally selecting a tanker or tanker missions. "
-            "Success means the command was accepted, not completed; poll "
+            "A rejected request includes the game's explanation in error.details.reason. "
+            "Queue completion means the refuel order was accepted, not completed; check "
             "cmo_unit_combat_status_get for progress."
         ),
         annotations=_non_idempotent_mutation_annotations(),
@@ -1977,8 +2056,9 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         name="cmo_unit_attack_contact",
         title="Order CMO unit to attack contact",
         description=_queued_mutation_description(
-            "Submit an auto, manual-target, or manual-weapon attack command. Success means the "
-            "command was accepted, not completed; poll cmo_unit_combat_status_get for progress. "
+            "Submit an auto, manual-target, or manual-weapon attack command. A rejected order "
+            "is not assigned. Queue completion means the order was accepted, not completed; use "
+            "cmo_unit_combat_status_get for progress. "
             "If an active Patrol is configured and authorized to investigate or engage this "
             "in-scope contact automatically, control it through the mission and doctrine rather "
             "than using this tool as a routine override. "
@@ -2103,7 +2183,7 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
     async def mission_list(
         side_guid: str | None = None,
         side_name: str | None = None,
-        page_size: Annotated[int, Field(ge=1, le=500)] = 100,
+        page_size: Annotated[int, Field(ge=1, le=500)] = 8,
         cursor: str | None = None,
         mission_class: MissionResultClass | None = None,
         category: MissionCategory | None = None,
@@ -2125,10 +2205,12 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
     server.add_tool(
         mission_list,
         name="cmo_mission_list",
-        title="List CMO missions",
+        title="List detailed CMO mission settings",
         description=(
-            "List missions for exactly one side, optionally filtering by mission class or "
-            "ordinary mission, package, or task-pool category."
+            "Full mission settings for one side. For a quick player-side index use "
+            "cmo_situation_get.missions; for one mission use cmo_mission_get. Filter by "
+            "mission class or category before paging. Each row is expensive: keep pages "
+            "small and follow next_cursor until null."
         ),
         annotations=_read_only_annotations(),
         structured_output=True,
@@ -2312,7 +2394,16 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         side_guid: Annotated[str | None, Field(min_length=1)] = None,
         unit_guid: Annotated[str | None, Field(min_length=1)] = None,
         mission_guid: Annotated[str | None, Field(min_length=1)] = None,
-        weapon_dbid: Annotated[int | None, Field(ge=1)] = None,
+        weapon_dbid: Annotated[
+            int | None,
+            Field(
+                ge=1,
+                description=(
+                    "Use the specific weapon's database ID from loadout or inventory. "
+                    "Some builds return empty entries without it, even with full_wra=true."
+                ),
+            ),
+        ] = None,
         contact_guid: Annotated[str | None, Field(min_length=1)] = None,
         target_type: WraTargetTypeValue | None = None,
         full_wra: Annotated[
@@ -2348,8 +2439,9 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
             "or target_type is required even with full_wra=true; full_wra does not mean all targets. "
             "scope=side requires side_guid only; scope=unit requires unit_guid and allows side_guid; "
             "scope=mission requires side_guid and mission_guid. Do not mix unit_guid and mission_guid. "
-            "Empty entries means no rules returned for this query, not permission or prohibition. "
-            "Example: {scope:'unit', unit_guid:'UNIT-GUID', contact_guid:'CONTACT-GUID', full_wra:true}."
+            "An empty list or a weapon ID/name without settings establishes neither permission "
+            "nor prohibition. Missing fields are unknown, not zero. "
+            "Supply weapon_dbid from inventory when checking a particular weapon."
         ),
         annotations=_read_only_annotations(),
         structured_output=True,
@@ -2870,6 +2962,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
             "side_guid only; scope=unit requires unit_guid, allows side_guid, and forbids "
             "mission_guid; scope=mission requires side_guid and mission_guid and forbids "
             "unit_guid. Provide at least one doctrine update field. "
+            "Compare each requested field with the completed result (effective doctrine). "
+            "An inherit request removes an override; the result shows the inherited value. "
             "Example: {scope:'unit', unit_guid:'UNIT-GUID', weapon_control_air:'Hold'}."
         ),
         annotations=_mutation_annotations(),
@@ -2916,7 +3010,9 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
             "Set salvo size, shooter count, firing range, and self-defence range for one weapon "
             "and exactly one of contact_guid or target_type. scope=side requires side_guid only; "
             "scope=unit requires unit_guid and allows side_guid; scope=mission requires side_guid "
-            "and mission_guid. Do not mix unit_guid and mission_guid."
+            "and mission_guid. Do not mix unit_guid and mission_guid. Check the completed "
+            "result's settings for the matching weapon. An empty list or a weapon ID/name alone "
+            "does not confirm the change; do not resend."
         ),
         annotations=_mutation_annotations(),
         structured_output=True,
@@ -3468,8 +3564,11 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         title="Mission flight waypoint edit",
         description=_queued_mutation_description(
             "Edit one generated mission flight, not a unit course. Use the 1-based index and its waypoint_guid from "
-            "cmo_mission_flight_plan_list; insert_before needs coordinates. Delete removes one point. "
-            "Refresh recalculates timing/fuel. Always relist before another edit."
+            "cmo_mission_flight_plan_list, not the waypoint number in description. "
+            "Unnumbered rows cannot be edited. insert_before needs coordinates. Delete removes one point. "
+            "Refresh requests timing/fuel recalculation. Check result.verified for inserts "
+            "and deletes; on unverified, read detail and relist instead of retrying. "
+            "Always relist before another edit."
         ),
         annotations=_destructive_mutation_annotations(),
         structured_output=True,

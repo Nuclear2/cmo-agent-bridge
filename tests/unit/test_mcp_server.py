@@ -1454,6 +1454,12 @@ async def test_server_exposes_local_tools_with_operation_annotations() -> None:
 
     attack_description = tools_by_name["cmo_unit_attack_contact"].description
     assert attack_description is not None
+    assert "rejected order" in attack_description
+    assert "error.details.reason" in (tools_by_name["cmo_unit_refuel"].description or "")
+    loadout_description = tools_by_name["cmo_unit_loadout_set"].description or ""
+    assert "operation.result.verified" in loadout_description
+    assert "ready_time_seconds" in loadout_description
+    assert "ignore_magazines=false" in loadout_description
     assert "active Patrol" in attack_description
     assert "mission and doctrine" in attack_description
 
@@ -1507,6 +1513,11 @@ async def test_final_campaign_contract_is_reflected_in_mcp_input_schemas() -> No
         return cast(dict[str, JsonValue], properties[field_name])
 
     assert property_schema("cmo_dialog_acknowledge", "dialog_id")["pattern"] == "^[0-9a-f]{64}$"
+    pulse_wait = property_schema("cmo_simulation_pulse", "timeout_seconds")
+    assert pulse_wait["default"] == 10
+    assert pulse_wait["exclusiveMinimum"] == 0 and pulse_wait["maximum"] == 120
+    assert "mission plan" in str(pulse_wait["description"])
+    assert "request IDs" in str(pulse_wait["description"])
     assert "scenario_message" in str(property_schema("cmo_watch", "message_cursor")["description"])
 
     def any_of(tool_name: str, field_name: str) -> list[dict[str, JsonValue]]:
@@ -1551,6 +1562,9 @@ async def test_final_campaign_contract_is_reflected_in_mcp_input_schemas() -> No
         4,
     }
     assert "manual-throttle" in str(manual_throttle_value_schema["description"])
+    assert "manual_speed" in str(manual_throttle_value_schema["description"])
+    speed = str(property_schema("cmo_unit_set", "manual_speed")["description"])
+    assert "knots" in speed and "manual_throttle" in speed and "OFF" in speed
 
     unit_throttle = enum_branch("cmo_unit_set", "throttle")
     assert cast(list[JsonValue], unit_throttle["enum"]) == [
@@ -1633,6 +1647,9 @@ async def test_final_campaign_contract_is_reflected_in_mcp_input_schemas() -> No
     assert "Air" in cast(list[JsonValue], contact_type["enum"])
     assert "ActivationPoint" in cast(list[JsonValue], contact_type["enum"])
     mission_class = enum_branch("cmo_mission_list", "mission_class")
+    assert property_schema("cmo_mission_list", "page_size")["default"] == 8
+    assert "next_cursor" in (tools_by_name["cmo_mission_list"].description or "")
+    assert "unverified" in (tools_by_name["cmo_mission_flight_waypoint_edit"].description or "")
     assert set(cast(list[JsonValue], mission_class["enum"])) == {
         "none",
         "strike",
@@ -2175,6 +2192,8 @@ async def test_advertised_doctrine_selector_schema_matches_runtime_models(name: 
         base["target_type"] = "Aircraft"
         if name.endswith("get"):
             base["full_wra"] = True
+            fields = cast(dict[str, Any], schema["properties"])
+            assert "empty entries" in fields["weapon_dbid"]["description"]
         else:
             base.update(
                 {
@@ -2299,6 +2318,29 @@ async def test_unit_read_tools_split_catalog_native_text_and_narrow_batch() -> N
             None,
         ),
     ]
+
+
+@pytest.mark.asyncio
+async def test_batch_readiness_is_one_call_and_schema_explains_mission_routes() -> None:
+    result = _unit_operational_status_batch_result()
+    row = cast(list[dict[str, JsonValue]], result["items"])[0]
+    row["readiness"] = {"ready_time_seconds": 0, "airborne_time_seconds": None, "fuels": []}
+    app = _FakeApplication({"unit.operational_status.batch": _success(result)})
+    server = create_mcp_server(app)
+    args: dict[str, JsonValue] = {"unit_guids": ["UNIT-1"], "include_readiness": True}
+    response = await server.call_tool("cmo_unit_operational_status_batch", args)
+    assert _structured_result(response) == result
+    assert app.calls == [_Call("unit.operational_status.batch", args, None)]
+    tools = {tool.name: tool for tool in await server.list_tools()}
+    for name, option in [
+        ("cmo_unit_operational_status_batch", "include_readiness"),
+        ("cmo_situation_delta", "include_unit_status"),
+    ]:
+        schema = tools[name].inputSchema["properties"][option]
+        assert schema["default"] is False and "fuel" in schema["description"]
+    course = tools["cmo_unit_set"].inputSchema["properties"]["course"]
+    assert "cmo_mission_flight_plan_list" in course["description"]
+    assert "cmo_unit_get" in (tools["cmo_unit_set"].description or "")
 
 
 @pytest.mark.asyncio

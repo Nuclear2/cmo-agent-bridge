@@ -4,7 +4,7 @@ Use this reference when the plugin or Skill is installed but the MCP tools are a
 `cmo_bridge_diagnose` reports incomplete setup, `cmo_bridge_status` times out, or either bridge event
 must be mounted or repaired.
 
-`v0.11.1` is a Preview GitHub pre-release. Start with a saved scenario copy and do not assume
+`v0.12.0` is a Preview GitHub pre-release. Start with a saved scenario copy and do not assume
 compatibility with an unverified CMO build.
 
 ## Identify the failed layer
@@ -131,7 +131,7 @@ permissions block the command.
 Get-Command uv, uvx
 uv --version
 
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.11.1/cmo_agent_bridge-0.11.1-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.12.0/cmo_agent_bridge-0.12.0-py3-none-any.whl"
 uvx --python 3.12 --from $wheel cmo-bridge version
 ```
 
@@ -284,10 +284,10 @@ after another end event. Distinguish those values; do not infer unobserved award
 a disposable copy and do not insert a fake unit just to make capture succeed.
 
 Use registered MCP tools for normal Agent operation. Direct CLI `invoke` is a smoke-test or recovery
-fallback, not a way to bypass the MCP pause gate. It performs the same synchronous Lua polling: if
-the host UI preflight verifies that CMO is paused, it returns `SCENARIO_NOT_ADVANCING` without
-publishing the operation or waiting for or retrying Lua polling. Do not loop that command while
-paused. Use the MCP time tools when available to open a controlled 1x window; if they are absent,
+fallback, not a way to bypass the MCP pause gate. If CMO is paused the bridge can reject a call
+before publication or cancel a read already in flight (`phase="awaiting_read"`). On
+`SCENARIO_NOT_ADVANCING`, stop the batch. Use the MCP time tools when available to open a
+controlled 1x window; if they are absent,
 ask the user to release time at 1x for the bounded fallback call and re-pause afterward.
 
 For a direct CLI smoke test, first verify that CMO is running, scenario time is advancing, and the

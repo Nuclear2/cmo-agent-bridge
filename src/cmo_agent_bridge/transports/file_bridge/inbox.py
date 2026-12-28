@@ -31,4 +31,5 @@ class InboxPublisher:
             self.paths.inbox,
             data,
             retry_seconds=self.replace_retry_seconds,
+            retry_access_denied=True,
         )

@@ -836,7 +836,7 @@ local function side_api_selector(arguments, side)
     return object_name(side)
 end
 
-local function page_and_project(normalized, arguments, fields, operation)
+local function page_and_project(normalized, arguments, fields, operation, read_detail)
     table.sort(normalized, function(left, right)
         if left.guid == right.guid then
             return left.name < right.name
@@ -865,9 +865,16 @@ local function page_and_project(normalized, arguments, fields, operation)
     local items = Json.array()
     for index = offset + 1, final_index do
         local source = normalized[index]
+        local hydrate = read_detail
         local item = Json.object({ guid = source.guid })
         for _, field in ipairs(fields) do
             if wanted == nil or wanted[field] then
+                -- Materialize only this page, and only if the projection
+                -- asks for something beyond the sort/filter keys.
+                if hydrate and source[field] == nil then
+                    source = hydrate(source)
+                    hydrate = nil
+                end
                 item[field] = source[field]
             end
         end
@@ -922,6 +929,7 @@ local function collect_reference_point_guids(side, value, index)
     local known_guids = index.by_id
 
     local result = Json.array()
+    local complete = true
     for _, item in ipairs(collect_ordered(value)) do
         local guid = ""
         if type(item) == "string" or type(item) == "number" then
@@ -938,9 +946,11 @@ local function collect_reference_point_guids(side, value, index)
         end
         if guid ~= "" then
             result[#result + 1] = guid
+        else
+            complete = false
         end
     end
-    return result
+    return result, complete
 end
 
 local function ordered_strings(value)
@@ -2327,40 +2337,40 @@ local function read_unit_by_guid(unit_guid, label)
     return unit
 end
 
-function UnitRead.operational_status_from_wrapper(unit, unit_guid)
-    local mission = UnitRead.exact_get(unit, "mission")
-    local mission_guid = Json.null
-    local mission_name = Json.null
-    if mission ~= nil and mission ~= Json.null then
-        if type(mission) == "string" then
-            mission_name = nullable_text(mission)
-        else
-            mission_guid = nullable_text(UnitRead.exact_get(mission, "guid"))
-            mission_name = nullable_text(UnitRead.exact_get(mission, "name"))
-        end
-    end
+function UnitRead.add_motion(row, unit, mission)
+    row.mission_name = type(mission) == "string" and nullable_text(mission)
+        or nullable_text(UnitRead.exact_get(mission, "name"))
     local loadout_dbid = nullable_integer(UnitRead.exact_get(unit, "loadoutdbid"))
     if loadout_dbid ~= Json.null and loadout_dbid <= 0 then
         loadout_dbid = Json.null
     end
-    return Json.object({
+    row.loadout_dbid = loadout_dbid
+    row.altitude = nullable_number(UnitRead.exact_get(unit, "altitude"))
+    row.speed = nullable_number(UnitRead.exact_get(unit, "speed"))
+    row.heading = nullable_number(UnitRead.exact_get(unit, "heading"))
+end
+
+function UnitRead.operational_status_from_wrapper(unit, unit_guid)
+    local mission = UnitRead.exact_get(unit, "mission")
+    local row = Json.object({
         unit_guid = unit_guid,
         name = text_or(UnitRead.exact_get(unit, "name"), ""),
         type = text_or(UnitRead.exact_get(unit, "type"), ""),
         latitude = number_or(UnitRead.exact_get(unit, "latitude"), 0),
         longitude = number_or(UnitRead.exact_get(unit, "longitude"), 0),
-        altitude = number_or(UnitRead.exact_get(unit, "altitude"), 0),
-        speed = number_or(UnitRead.exact_get(unit, "speed"), 0),
-        heading = number_or(UnitRead.exact_get(unit, "heading"), 0),
         operating = boolean_or(UnitRead.exact_get(unit, "isOperating"), false),
         condition = text_or(UnitRead.exact_get(unit, "condition"), ""),
         unit_state = text_or(UnitRead.exact_get(unit, "unitstate"), ""),
         fuel_state = text_or(UnitRead.exact_get(unit, "fuelstate"), ""),
         weapon_state = text_or(UnitRead.exact_get(unit, "weaponstate"), ""),
-        mission_guid = mission_guid,
-        mission_name = mission_name,
-        loadout_dbid = loadout_dbid,
+        mission_guid = nullable_text(UnitRead.exact_get(mission, "guid")),
     })
+    UnitRead.add_motion(row, unit, mission)
+    -- Keep the original batch's numeric fallbacks; observations leave unknown motion null.
+    row.altitude = number_or(row.altitude, 0)
+    row.speed = number_or(row.speed, 0)
+    row.heading = number_or(row.heading, 0)
+    return row
 end
 
 function UnitRead.operational_status_batch_result(arguments)
@@ -2368,9 +2378,19 @@ function UnitRead.operational_status_batch_result(arguments)
     for _, value in ipairs(collect(arguments.unit_guids)) do
         local unit_guid = tostring(value)
         local unit = read_unit_by_guid(unit_guid, "ScenEdit_GetUnit failed")
-        items[#items + 1] = UnitRead.operational_status_from_wrapper(unit, unit_guid)
+        local row = UnitRead.operational_status_from_wrapper(unit, unit_guid)
+        if arguments.include_readiness then row.readiness = UnitRead.readiness(unit) end
+        items[#items + 1] = row
     end
-    return Json.object({ items = items })
+    local result = Json.object({ items = items })
+    if arguments.include_readiness then
+        local ok, now = pcall(ScenEdit_CurrentTime)
+        if ok then result.time_seconds = nullable_number(now) end
+        if #Json.encode(result) > UnitRead.RESULT_BUDGET_BYTES then
+            error("Operational status exceeds the response budget; request fewer units")
+        end
+    end
+    return result
 end
 
 CMO_AGENT_BRIDGE_TERRAIN = {}
@@ -2555,7 +2575,20 @@ local function unit_fuel_results(unit)
     return output
 end
 
+function UnitRead.readiness(unit)
+    return Json.object({
+        ready_time_seconds = nullable_number(
+            safe_get(unit, { "readytime_v", "ReadyTime_v", "ReadyTimeV" })
+        ),
+        airborne_time_seconds = nullable_number(
+            safe_get(unit, { "airbornetime_v", "AirborneTime_v", "AirborneTimeV" })
+        ),
+        fuels = unit_fuel_results(unit),
+    })
+end
+
 local function unit_combat_status_from_wrapper(unit, fallback_guid)
+    local readiness = UnitRead.readiness(unit)
     local target = safe_get(unit, { "target", "Target" })
     local target_guid = object_guid(target)
     if target_guid == "" then
@@ -2587,15 +2620,11 @@ local function unit_combat_status_from_wrapper(unit, fallback_guid)
         unit_state = text_or(safe_get(unit, { "unitstate", "UnitState" }), ""),
         fuel_state = text_or(safe_get(unit, { "fuelstate", "FuelState" }), ""),
         weapon_state = text_or(safe_get(unit, { "weaponstate", "WeaponState" }), ""),
-        ready_time_seconds = nullable_number(
-            safe_get(unit, { "readytime_v", "ReadyTime_v", "ReadyTimeV" })
-        ),
-        airborne_time_seconds = nullable_number(
-            safe_get(unit, { "airbornetime_v", "AirborneTime_v", "AirborneTimeV" })
-        ),
+        ready_time_seconds = readiness.ready_time_seconds,
+        airborne_time_seconds = readiness.airborne_time_seconds,
         loadout_dbid = loadout_dbid,
         damage = unit_damage_result(unit),
-        fuels = unit_fuel_results(unit),
+        fuels = readiness.fuels,
         target_contact_guid = target_guid,
         firing_at_contact_guids = collect_identifiers(
             safe_get(unit, { "firingAt", "FiringAt", "firingat" })
@@ -2617,11 +2646,15 @@ end
 
 local function unit_loadout_result(unit_guid)
     local unit = read_unit_by_guid(unit_guid, "loadout unit readback failed")
+    local observed_guid = object_guid(unit)
+    if observed_guid == "" or lower_text(observed_guid) ~= lower_text(unit_guid) then
+        error("loadout readback did not identify the requested unit")
+    end
     local ok, loadout = pcall(
         ScenEdit_GetLoadout,
         { unitname = unit_guid, LoadoutID = 0 }
     )
-    if not ok or loadout == nil then
+    if not ok or (type(loadout) ~= "table" and type(loadout) ~= "userdata") then
         error("ScenEdit_GetLoadout failed: " .. text_or(loadout, "no loadout returned"))
     end
     local weapons = Json.array()
@@ -2666,10 +2699,7 @@ local function unit_loadout_result(unit_guid)
         error("current loadout DBID could not be read")
     end
     return Json.object({
-        unit_guid = text_or(
-            safe_get(unit, { "guid", "Guid", "GUID" }),
-            unit_guid
-        ),
+        unit_guid = observed_guid,
         loadout_dbid = loadout_dbid,
         name = text_or(safe_get(loadout, { "name", "Name" }), ""),
         ready_time_seconds = nullable_number(
@@ -2708,9 +2738,13 @@ local function unit_loadout_set_result(arguments)
         error("ScenEdit_SetLoadout failed: " .. text_or(changed, "false"))
     end
     local actual = unit_loadout_result(unit_guid)
-    if actual.loadout_dbid ~= requested_loadout then
-        error("loadout readback did not match the requested DBID")
-    end
+    -- CMO can accept the order and change the ready timer without equipping the stores.
+    actual.requested_loadout_dbid = requested_loadout
+    actual.verified = actual.loadout_dbid == requested_loadout
+    actual.detail = actual.verified
+        and "Loadout DBID matched. Check weapons and ready time before launch."
+        or "CMO accepted the order but the loadout DBID differs. Ready time may have changed."
+            .. " Check stores before any new order."
     return actual
 end
 
@@ -3169,8 +3203,12 @@ local function unit_refuel_result(arguments)
     if not ok then
         error("ScenEdit_RefuelUnit failed: " .. text_or(message, "unknown error"))
     end
-    if text_or(message, "") ~= "" then
-        error("ScenEdit_RefuelUnit rejected command: " .. text_or(message, "unknown error"))
+    -- A normal, non-empty string is the API's explicit refusal, not a Lua exception.
+    if type(message) ~= "string" then
+        error("ScenEdit_RefuelUnit returned an unexpected " .. type(message))
+    end
+    if message ~= "" then
+        return nil, message
     end
     return unit_command_snapshot(unit_guid, "refuel")
 end
@@ -3689,6 +3727,9 @@ local function unit_attack_contact_result(arguments, context)
         contact_guid,
         options
     )
+    if attack_ok and assigned == false then
+        return nil, "ScenEdit_AttackContact returned false"
+    end
     if not attack_ok or assigned ~= true then
         error("ScenEdit_AttackContact failed: " .. text_or(assigned, "false"))
     end
@@ -4629,10 +4670,7 @@ local function mission_core_size_value(mission, field)
 end
 
 local function nullable_flight_quantity(value)
-    local numeric = nullable_integer(value)
-    if numeric == Json.null then
-        numeric = nullable_integer(safe_get(value, { "value__", "Value", "value" }))
-    end
+    local numeric = nullable_enum_integer(value)
     if numeric ~= Json.null then
         return numeric
     end
@@ -4641,14 +4679,14 @@ local function nullable_flight_quantity(value)
     if rendered_ok and rendered_value ~= nil then
         rendered = rendered_value
     end
-    local key = string.lower(string.gsub(text_or(rendered, ""), "[^%w]", ""))
-    if key == "all" or string.find(key, "all", 1, true) ~= nil then
-        return "all"
-    end
-    if key == "nopreferences" or key == "none" then
-        return 0
-    end
+    local display = text_or(rendered, "")
+    local name = BRIDGE.cmo_enum.parsed_display(display) or display
+    -- Match the entire label: Flight_x1 is a prefix of Flight_x12.
+    local key = string.lower(string.gsub(name, "[_%s]", ""))
     local quantities = {
+        all = "all",
+        nopreferences = 0,
+        none = 0,
         flightx1 = 1,
         flightx2 = 2,
         flightx3 = 3,
@@ -4657,12 +4695,7 @@ local function nullable_flight_quantity(value)
         flightx8 = 8,
         flightx12 = 12,
     }
-    for name, quantity in pairs(quantities) do
-        if string.find(key, name, 1, true) ~= nil then
-            return quantity
-        end
-    end
-    return Json.null
+    return quantities[key] or Json.null
 end
 
 local function nullable_loop_type(value)
@@ -4810,23 +4843,35 @@ local function mission_air_refueling_value(mission, details, keys)
     return value
 end
 
-local function normalized_mission_refuel_unrep(value)
+local refuel_unrep_names = {
+    [0] = "Always_ExceptTankersRefuellingTankers",
+    [1] = "Never",
+    [2] = "Always_IncludingTankersRefuellingTankers",
+}
+
+local function normalized_refuel_unrep(value)
     if value == nil or value == Json.null then
         return Json.null
     end
-    local numeric = tonumber(value)
-    if numeric == 0 then return "Always_ExceptTankersRefuellingTankers" end
-    if numeric == 1 then return "Never" end
-    if numeric == 2 then return "Always_IncludingTankersRefuellingTankers" end
+    local name = refuel_unrep_names[tonumber(value)]
+    if name ~= nil then return name end
     local key = string.lower(string.gsub(tostring(value), "[^%w]", ""))
     if string.find(key, "including", 1, true) ~= nil then
-        return "Always_IncludingTankersRefuellingTankers"
+        return refuel_unrep_names[2]
     elseif string.find(key, "except", 1, true) ~= nil then
-        return "Always_ExceptTankersRefuellingTankers"
+        return refuel_unrep_names[0]
     elseif string.find(key, "never", 1, true) ~= nil then
-        return "Never"
+        return refuel_unrep_names[1]
     end
     return Json.null
+end
+
+-- SetDoctrine can silently ignore the long names. Keep numeric codes and "inherit" intact.
+function BRIDGE.refuel_doctrine_input(value)
+    for code, name in pairs(refuel_unrep_names) do
+        if value == name then return code end
+    end
+    return value
 end
 
 local function normalized_tanker_usage(value)
@@ -4986,7 +5031,7 @@ local function mission_air_refueling_settings(mission, details)
         return nil
     end
     return {
-        use_refuel_unrep = normalized_mission_refuel_unrep(values.use_refuel_unrep),
+        use_refuel_unrep = normalized_refuel_unrep(values.use_refuel_unrep),
         tanker_usage = normalized_tanker_usage(values.tanker_usage),
         launch_without_tankers_in_place = nullable_boolean(
             values.launch_without_tankers_in_place
@@ -5036,7 +5081,10 @@ function BRIDGE.mission_monitor_fields(mission, side, mission_class, point_index
         local zone = safe_get(details, mission_class == "patrol"
             and { "PatrolZone", "patrolzone" } or { "Zone", "zone" })
         if zone ~= nil then
-            reference_point_guids = collect_reference_point_guids(side, zone, point_index)
+            local guids, complete = collect_reference_point_guids(side, zone, point_index)
+            -- A missing vertex changes the shape. Do not connect its neighbours
+            -- for observation; keep the existing mission detail projection.
+            if complete or not point_index then reference_point_guids = guids end
         end
     end
     local flight_size = Json.null
@@ -5095,9 +5143,23 @@ function BRIDGE.mission_monitor_fields(mission, side, mission_class, point_index
 end
 end
 
-local function mission_full_result(mission, side)
-    local mission_class, mission_class_string = mission_class_values(mission)
-    local category, parent_task_pool_guid, package_guids = mission_category_values(mission)
+local function mission_header(mission, include_category, row)
+    if not row then
+        row = {
+            guid = text_or(safe_get(mission, { "guid", "Guid", "GUID" }), "unknown-mission"),
+            name = text_or(safe_get(mission, { "name", "Name" }), ""),
+        }
+        row.mission_class, row.mission_class_string = mission_class_values(mission)
+    end
+    if include_category and not row.category then
+        row.category, row.parent_task_pool_guid, row.package_guids = mission_category_values(mission)
+    end
+    return row
+end
+
+local function mission_full_result(mission, side, header)
+    header = mission_header(mission, true, header)
+    local mission_class = header.mission_class
     local focus, details, option_details = BRIDGE.mission_monitor_fields(mission, side, mission_class)
     local patrol_type = Json.null
     local strike_type = Json.null
@@ -5397,13 +5459,15 @@ local function mission_full_result(mission, side)
                 { "AttackDepthSubmarine", "attackdepthsubmarine" }
             )
         )
-        strike_minimum_trigger = nullable_scalar(
-            mission_option_value(
-                details,
-                option_details,
-                { "StrikeMinimumTrigger", "strikeminimumtrigger" }
+        strike_minimum_trigger, readback_evidence.strike_minimum_trigger =
+            BRIDGE.cmo_enum.readback(
+                mission_option_value(
+                    details,
+                    option_details,
+                    { "StrikeMinimumTrigger", "strikeminimumtrigger" }
+                )
             )
-        )
+        strike_minimum_trigger = nullable_text(strike_minimum_trigger)
         strike_max_flights = nullable_integer(
             mission_option_value(
                 details,
@@ -5517,14 +5581,14 @@ local function mission_full_result(mission, side)
     end
 
     local result = {
-        guid = text_or(safe_get(mission, { "guid", "Guid", "GUID" }), "unknown-mission"),
-        name = text_or(safe_get(mission, { "name", "Name" }), ""),
+        guid = header.guid,
+        name = header.name,
         side_name = object_name(safe_get(mission, { "side", "Side" })),
         mission_class = mission_class,
-        mission_class_string = mission_class_string,
-        category = category,
-        parent_task_pool_guid = parent_task_pool_guid,
-        package_guids = package_guids,
+        mission_class_string = header.mission_class_string,
+        category = header.category,
+        parent_task_pool_guid = header.parent_task_pool_guid,
+        package_guids = header.package_guids,
         active = boolean_or(safe_get(mission, { "isactive", "isActive", "IsActive" }), false),
         start_time = nullable_text(safe_get(mission, { "starttime", "StartTime" })),
         end_time = nullable_text(safe_get(mission, { "endtime", "EndTime" })),
@@ -5595,21 +5659,20 @@ local function mission_list_result(arguments)
         error("ScenEdit_GetMissions failed: " .. text_or(wrappers, "no missions returned"))
     end
     local normalized = {}
+    local by_class = arguments.mission_class ~= nil and arguments.mission_class ~= Json.null
+    local by_category = arguments.category ~= nil and arguments.category ~= Json.null
     for _, mission in ipairs(collect(wrappers)) do
-        local result = mission_full_result(mission, side)
-        if arguments.mission_class == nil
-            or arguments.mission_class == Json.null
-            or lower_text(result.mission_class) == lower_text(arguments.mission_class)
+        local row = mission_header(mission, by_category)
+        if (not by_class or lower_text(row.mission_class) == lower_text(arguments.mission_class))
+            and (not by_category or lower_text(row.category) == lower_text(arguments.category))
         then
-            if arguments.category == nil
-                or arguments.category == Json.null
-                or lower_text(result.category) == lower_text(arguments.category)
-            then
-                normalized[#normalized + 1] = result
-            end
+            row.wrapper = mission
+            normalized[#normalized + 1] = row
         end
     end
-    return page_and_project(normalized, arguments, MISSION_FIELDS, "mission.list")
+    return page_and_project(normalized, arguments, MISSION_FIELDS, "mission.list", function(row)
+        return mission_full_result(row.wrapper, side, row)
+    end)
 end
 
 local function mission_get_result(arguments)
@@ -6281,6 +6344,25 @@ BRIDGE.mission_update_preflight = function(arguments)
     }
 end
 
+function BRIDGE.mission_scalar_matches(check, requested)
+    if check.semantic == "cmo_enum" then
+        return BRIDGE.cmo_enum.values_equivalent(requested, check.actual, check.evidence)
+    end
+    if check.actual == requested then return true end
+
+    -- CMO can store a physical quantity as System.Single. Accept exactly the
+    -- value obtained by narrowing the request, never an arbitrary tolerance.
+    -- Don't round the observation or relax counts, strings, flags or IDs.
+    if check.semantic == "measurement"
+        and type(requested) == "number" and type(check.actual) == "number"
+        and check.actual ~= 0 and math.abs(check.actual) < math.huge
+        and string.pack and string.unpack
+    then
+        return check.actual == string.unpack("f", string.pack("f", requested))
+    end
+    return false
+end
+
 local function mission_update_result(arguments, context)
     local side = context.side
     local side_selector = context.side_selector
@@ -6394,30 +6476,38 @@ local function mission_update_result(arguments, context)
         {
             argument = "transit_altitude_aircraft",
             actual = actual.transit_altitude_aircraft,
+            semantic = "measurement",
         },
         {
             argument = "station_altitude_aircraft",
             actual = actual.station_altitude_aircraft,
+            semantic = "measurement",
         },
         {
             argument = "attack_altitude_aircraft",
             actual = actual.attack_altitude_aircraft,
+            semantic = "measurement",
         },
         {
             argument = "transit_depth_submarine",
             actual = actual.transit_depth_submarine,
+            semantic = "measurement",
         },
         {
             argument = "station_depth_submarine",
             actual = actual.station_depth_submarine,
+            semantic = "measurement",
         },
         {
             argument = "attack_depth_submarine",
             actual = actual.attack_depth_submarine,
+            semantic = "measurement",
         },
         {
             argument = "strike_minimum_trigger",
             actual = actual.strike_minimum_trigger,
+            semantic = "cmo_enum",
+            evidence = readback_evidence.strike_minimum_trigger,
         },
         { argument = "strike_max_flights", actual = actual.strike_max_flights },
         {
@@ -6427,24 +6517,28 @@ local function mission_update_result(arguments, context)
         {
             argument = "strike_min_distance_aircraft",
             actual = actual.strike_min_distance_aircraft,
+            semantic = "measurement",
         },
         {
             argument = "strike_max_distance_aircraft",
             actual = actual.strike_max_distance_aircraft,
+            semantic = "measurement",
         },
         {
             argument = "strike_min_distance_ship",
             actual = actual.strike_min_distance_ship,
+            semantic = "measurement",
         },
         {
             argument = "strike_max_distance_ship",
             actual = actual.strike_max_distance_ship,
+            semantic = "measurement",
         },
         { argument = "focus_on_strike", actual = actual.focus_on_strike },
         { argument = "arming_delay", actual = actual.arming_delay },
         { argument = "mines_per_set", actual = actual.mines_per_set },
-        { argument = "mine_spacing_m", actual = actual.mine_spacing_m },
-        { argument = "set_spacing_m", actual = actual.set_spacing_m },
+        { argument = "mine_spacing_m", actual = actual.mine_spacing_m, semantic = "measurement" },
+        { argument = "set_spacing_m", actual = actual.set_spacing_m, semantic = "measurement" },
         { argument = "laying_method", actual = actual.laying_method },
         { argument = "cargo_subtype", actual = actual.cargo_subtype },
         { argument = "destination_guid", actual = actual.destination_guid },
@@ -6457,15 +6551,7 @@ local function mission_update_result(arguments, context)
     for _, check in ipairs(scalar_checks) do
         local requested = arguments[check.argument]
         if requested ~= nil and requested ~= Json.null then
-            local matches = check.actual == requested
-            if check.semantic == "cmo_enum" then
-                matches = BRIDGE.cmo_enum.values_equivalent(
-                    requested,
-                    check.actual,
-                    check.evidence
-                )
-            end
-            if not matches then
+            if not BRIDGE.mission_scalar_matches(check, requested) then
                 local evidence = check.semantic == "cmo_enum"
                     and ("; " .. BRIDGE.cmo_enum.evidence_text(check.evidence))
                     or ""
@@ -6690,10 +6776,12 @@ local function mission_air_refueling_update_result(arguments, context)
         {
             argument = "fuel_percent_to_start_looking",
             actual = settings.fuel_percent_to_start_looking,
+            semantic = "measurement",
         },
         {
             argument = "tanker_max_distance_nm",
             actual = settings.tanker_max_distance_nm,
+            semantic = "measurement",
         },
         { argument = "tanker_one_time", actual = settings.tanker_one_time },
         {
@@ -6705,7 +6793,7 @@ local function mission_air_refueling_update_result(arguments, context)
         local requested = arguments[check.argument]
         if requested ~= nil
             and requested ~= Json.null
-            and check.actual ~= requested
+            and not BRIDGE.mission_scalar_matches(check, requested)
         then
             error(check.argument .. " did not match air-refueling readback")
         end
@@ -7309,27 +7397,6 @@ local function normalized_wcs(value)
     return Json.null
 end
 
-local function normalized_refuel_unrep(value)
-    if value == nil or value == Json.null then
-        return Json.null
-    end
-    local numeric = tonumber(value)
-    if numeric == 0 then return "Always_ExceptTankersRefuellingTankers" end
-    if numeric == 1 then return "Never" end
-    if numeric == 2 then return "Always_IncludingTankersRefuellingTankers" end
-    local key = string.lower(string.gsub(tostring(value), "[^%w]", ""))
-    if string.find(key, "including", 1, true) ~= nil then
-        return "Always_IncludingTankersRefuellingTankers"
-    end
-    if string.find(key, "except", 1, true) ~= nil then
-        return "Always_ExceptTankersRefuellingTankers"
-    end
-    if string.find(key, "never", 1, true) ~= nil then
-        return "Never"
-    end
-    return Json.null
-end
-
 local function normalized_emcon(value)
     if value == nil or value == Json.null then
         return Json.null
@@ -7525,6 +7592,9 @@ local function doctrine_set_result(arguments)
     for public_name, cmo_name in pairs(mapping) do
         local value = arguments[public_name]
         if value ~= nil and value ~= Json.null then
+            if public_name == "refuel_unrep" then
+                value = BRIDGE.refuel_doctrine_input(value)
+            end
             updates[cmo_name] = value
         end
     end
@@ -7620,34 +7690,41 @@ local function doctrine_wra_value(value)
 end
 
 local function doctrine_wra_entry(value, key)
+    if type(value) ~= "table" and type(value) ~= "userdata" then
+        return nil
+    end
     local weapon_dbid = nullable_integer(
-        safe_get(value, { "weapon_dbid", "WeaponDBID", "weapon_id", "WeaponID" })
+        safe_get(value, { "WEAPON_DBID", "weapon_dbid", "WeaponDBID", "weapon_id", "WeaponID" })
     )
-    if weapon_dbid == Json.null and key ~= nil then
-        weapon_dbid = nullable_integer(string.match(tostring(key), "(%d+)"))
+    if weapon_dbid == Json.null and type(key) == "string" then
+        -- Only a WRA_<id> key identifies a weapon; an array index does not.
+        weapon_dbid = nullable_integer(string.match(string.lower(key), "^wra_(%d+)$"))
     end
     if weapon_dbid == Json.null or weapon_dbid <= 0 then
         return nil
     end
+    -- A single-weapon reply can carry the weapon header outside a nested WRA.
+    -- Also accept the documented flat members of a multi-weapon wrapper.
+    local rule = safe_get(value, { "WRA", "wra" }) or value
     return Json.object({
         weapon_dbid = weapon_dbid,
         weapon_name = text_or(
-            safe_get(value, { "weapon_name", "WeaponName", "name", "Name" }),
+            safe_get(value, { "WEAPON_NAME", "weapon_name", "WeaponName", "name", "Name" }),
             ""
         ),
         weapons_per_salvo = doctrine_wra_value(
-            safe_get(value, { "qty_salvo", "QtySalvo", "weapons_per_salvo" })
+            safe_get(rule, { "QTY_SALVO", "qty_salvo", "QtySalvo", "weapons_per_salvo" })
         ),
         shooters_per_salvo = doctrine_wra_value(
-            safe_get(value, { "shooter_salvo", "ShooterSalvo", "shooters_per_salvo" })
+            safe_get(rule, { "SHOOTER_SALVO", "shooter_salvo", "ShooterSalvo", "shooters_per_salvo" })
         ),
         firing_range = doctrine_wra_value(
-            safe_get(value, { "firing_range", "FiringRange" })
+            safe_get(rule, { "FIRING_RANGE", "firing_range", "FiringRange" })
         ),
         self_defence_range = doctrine_wra_value(
             safe_get(
-                value,
-                { "self_defence", "SelfDefence", "self_defence_range" }
+                rule,
+                { "SELF_DEFENCE", "self_defence", "SelfDefence", "self_defence_range" }
             )
         ),
     })
@@ -7675,7 +7752,7 @@ local function doctrine_wra_result(arguments, raw)
             entries[#entries + 1] = entry
         end
     end
-    local target_type = safe_get(raw, { "target_type", "TargetType" })
+    local target_type = safe_get(raw, { "TARGET_TYPE", "target_type", "TargetType" })
     if target_type == nil or target_type == Json.null then
         target_type = arguments.target_type
     end
@@ -7692,7 +7769,7 @@ local function doctrine_wra_result(arguments, raw)
     return Json.object({
         scope = tostring(arguments.scope),
         target_guid = doctrine_wra_target_guid(arguments),
-        level = text_or(safe_get(raw, { "level", "Level" }), tostring(arguments.scope)),
+        level = text_or(safe_get(raw, { "LEVEL", "level", "Level" }), tostring(arguments.scope)),
         target_type = target_type,
         entries = entries,
     })
@@ -7728,6 +7805,19 @@ local function doctrine_wra_set_result(arguments)
     local ok, changed = pcall(ScenEdit_SetDoctrineWRA, selector, settings)
     if not ok or changed == nil or changed == false then
         error("ScenEdit_SetDoctrineWRA failed: " .. text_or(changed, "false"))
+    end
+    -- Use the game's own settings, not an echo of the requested values. Older
+    -- builds may only acknowledge the setter, or give us an incomplete rule.
+    local result = doctrine_wra_result(arguments, changed)
+    for _, entry in ipairs(result.entries) do
+        if entry.weapon_dbid == arguments.weapon_dbid
+            and entry.weapons_per_salvo ~= Json.null
+            and entry.shooters_per_salvo ~= Json.null
+            and entry.firing_range ~= Json.null
+            and entry.self_defence_range ~= Json.null
+        then
+            return result
+        end
     end
     return doctrine_wra_read(arguments)
 end
@@ -9744,12 +9834,30 @@ local function dispatch()
     end
 
     claim_delivery(delivery)
-    local ok, result = pcall(handler, handler_context)
+    local ok, result, refusal = pcall(handler, handler_context)
     if not ok then
         local failure = response_error(
             "CMO_LUA_ERROR",
             "CMO Lua handler failed",
             Json.object({ operation = operation, reason = text_or(result, "unknown error") })
+        )
+        return emit_response(
+            delivery,
+            envelope(delivery, lineage_id, activation_id, scenario_time, Json.null, failure)
+        )
+    end
+    if (operation == "unit.refuel" or operation == "unit.attack_contact")
+        and result == nil and type(refusal) == "string" and refusal ~= "" then
+        local failure = response_error(
+            "CMO_LUA_ERROR",
+            "CMO declined the order",
+            Json.object({
+                operation = operation,
+                outcome = "command_rejected",
+                unit_guid = arguments.unit_guid or arguments.attacker_unit_guid,
+                contact_guid = arguments.contact_guid,
+                reason = refusal,
+            })
         )
         return emit_response(
             delivery,

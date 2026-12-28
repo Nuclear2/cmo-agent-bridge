@@ -15,6 +15,7 @@ class ObservationArgs(Contract):
     mission_guids: list[WorkflowId] = Field(default_factory=list, max_length=8)
     unit_guids: list[WorkflowId] = Field(default_factory=list, max_length=32)
     include_contacts: bool = True
+    include_unit_status: bool = False
     unit_offset: int = Field(default=0, ge=0)
     unit_limit: int = Field(default=32, ge=1, le=32)
 
@@ -36,8 +37,23 @@ class ObservedContact(Contract):
     longitude: float | None
 
 
-class ObservedUnit(Contract):
-    guid: str
+class UnitFuelResult(Contract):
+    type_code: int
+    name: str
+    current: float
+    max: float
+    percent: float | None
+
+
+class UnitReadiness(Contract):
+    ready_time_seconds: float | None
+    airborne_time_seconds: float | None
+    fuels: list[UnitFuelResult] = Field(
+        description="Per-tank readings. Multiple rows can share a fuel type. Empty means unreported."
+    )
+
+
+class _UnitState(Contract):
     name: str
     type: str
     mission_guid: str | None
@@ -53,8 +69,39 @@ class ObservedUnit(Contract):
     damage_percent: float | None
     fires: str | None
     flood: str | None
-    ready_seconds: float | None
     in_area: bool | None
+
+
+class UnitStatusDetails(Contract):
+    altitude: float | None
+    speed: float | None
+    heading: float | None
+    mission_name: str | None
+    loadout_dbid: int | None
+    readiness: UnitReadiness
+
+
+class ObservedUnit(_UnitState):
+    guid: str
+    ready_seconds: float | None
+    status: UnitStatusDetails | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
+class UnitSnapshot(_UnitState, UnitStatusDetails):
+    """Batch-compatible unit fields plus group, damage and area evidence."""
+
+    unit_guid: str
+
+    @classmethod
+    def from_observed(cls, unit: ObservedUnit) -> Self:
+        if unit.status is None:
+            raise ValueError("Missing requested unit status")
+        values = unit.model_dump(exclude={"guid", "ready_seconds", "status"})
+        # The existing batch uses empty text for unavailable CMO state labels.
+        # Normalize only the public snapshot; keep nullable evidence for comparisons.
+        for field in ("condition", "unit_state", "fuel_state", "weapon_state"):
+            values[field] = values[field] or ""
+        return cls(unit_guid=unit.guid, **values, **unit.status.model_dump())
 
 
 class ObservedMission(Contract):
@@ -74,6 +121,11 @@ class ObservedMission(Contract):
     takeoff_time: str | None = None
     time_on_target: str | None = None
     area: list[list[float]] | None = None
+    track: list[list[float]] | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description="Ordered [latitude, longitude] support points, not a coverage area.",
+    )
 
 
 class ObservationResult(Contract):

@@ -58,6 +58,7 @@ from cmo_agent_bridge.operations.registry import (
 )
 from cmo_agent_bridge.protocol.canonical import request_sha256
 from cmo_agent_bridge.protocol.models import ExchangeCommand, RequestBody
+from cmo_agent_bridge.protocol.response import is_confirmed_command_rejection
 from cmo_agent_bridge.protocol.response_models import (
     CompletedSettlement,
     RejectedSettlement,
@@ -1792,7 +1793,12 @@ class BridgeApplication:
             OperationClass.MUTATION,
             OperationClass.DESTRUCTIVE,
         }:
-            if evidence is None:
+            if is_confirmed_command_rejection(response_error, command.invocation):
+                if not isinstance(accepted.settlement, RejectedSettlement):
+                    raise _orchestration_protocol_error(
+                        operation, "confirmed command rejection lacks rejected settlement"
+                    )
+            elif evidence is None:
                 if accepted.settlement is not None:
                     raise _orchestration_protocol_error(
                         operation,

@@ -2,7 +2,7 @@
 param(
     [Parameter()]
     [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')]
-    [string]$Version = '0.11.1',
+    [string]$Version = '0.12.0',
 
     [Parameter()]
     [string]$BundlePath,

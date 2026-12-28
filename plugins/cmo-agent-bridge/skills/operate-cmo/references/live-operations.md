@@ -83,9 +83,9 @@ the run is ongoing. Look for `dialog` on the watch, error details or time state.
 notice is present, follow [Handle an unexpected stop](../SKILL.md#handle-an-unexpected-stop)
 before any further clock command. A disabled main window can give `state="blocked"` and
 unknown rate; this is not a normal pause. Only the specific notice may be acknowledged.
-Use registered MCP tools for normal Agent work. A fallback `cmo-bridge invoke` is still a
-synchronous Lua-backed call and follows the same gate: verified pause must return
-`SCENARIO_NOT_ADVANCING` without publishing the operation or waiting for or retrying Lua polling.
+Use registered MCP tools for normal Agent work. A fallback `cmo-bridge invoke` follows the same
+gate. A confirmed pause stops the call. If the UI check is slow, a read-only request can already
+be waiting for Lua; a pause detected then cancels that wait without a retry.
 Then choose the least intrusive procedure:
 
 - **Routine order:** keep the observed state and compression. Submit and resolve the order normally.
@@ -169,8 +169,15 @@ Read only what can affect the next decision:
    name, or GUIDs relevant to the decision.
 8. Read `cmo_unit_overview` for those slices. Use its native CMO text for assessment only; retain
    catalog GUIDs and exact-tool results as the control plane.
-9. Read `cmo_unit_operational_status_batch` and narrower exact unit detail, combat status, loadout,
-   inventory, and doctrine only for forces that might be committed.
+9. For up to 20 candidates use `cmo_unit_operational_status_batch` with `include_readiness=true`
+   when fuel or turnaround matters. If already checking changes, use the focused
+   `cmo_situation_delta` with `include_unit_status=true` instead. Reuse a current sample.
+   For shared capabilities, group comparable units by platform class and, for
+   aircraft, known `loadout_dbid`. If the fit is still unclear, use `cmo_unit_loadout_get`
+   or `cmo_unit_inventory_get` on one representative per group. Keep unknown fits separate.
+   For a unit-specific decision, check that unit: damage, prior expenditure or a different
+   configuration can change the answer. A sample never proves another unit's weapon counts,
+   sensor state or component GUIDs.
 10. Read commanded-side contacts, then fetch detail for contacts that could change the plan.
 11. Read effective doctrine, WRA, EMCON, sensor state, and existing weapon allocations where
    engagement or exposure is possible.
@@ -189,9 +196,17 @@ multi-step work that needs the exact runtime identity.
 ## Issue bounded orders
 
 - Resolve GUIDs before mutation and send only fields that should change.
-- Treat a `course` as an ordered waypoint list. Use `course=[]` only when intentionally clearing
-  it. Check the current plotted course with `cmo_unit_get` after time advances. An empty list
-  means no plotted waypoints; null means unavailable. A mission flight plan is separate.
+- Before diverting an assigned aircraft, compare its ordered `cmo_unit_get.course` with the
+  remaining legs in `cmo_mission_flight_plan_list` for its mission. Even a Support flight may
+  have a generated route. Match the flight and sequence, not just one shared waypoint.
+  An empty course means no plotted points; null means unavailable. Send `course=[]` only to
+  intentionally clear a unit route.
+- A completed `cmo_unit_set` can show the requested points, yet CMO may rejoin the plan at
+  an earlier leg. Avoid a trial diversion if the detour would cost too much fuel or time.
+  After time advances check the remaining legs, desired heading and actual track separately
+  from throttle or speed overrides. Allow for a turn or a passed point. If the old legs return,
+  report that the diversion did not persist. Do not loop, clear the course or detach the
+  aircraft to force it. Reassess mission geometry and timing within your authority.
 - Before changing a contact posture, compare classification, age, uncertainty, emissions,
   detections, side posture, and ROE. Proximity alone does not establish hostility.
 - Before a manual attack, read existing allocations and call
@@ -212,13 +227,22 @@ multi-step work that needs the exact runtime identity.
 - A mutation call returns a queue receipt. Use `cmo_request_get` or `cmo_request_wait` to obtain its
   eventual CMO result; a wait timeout never cancels it, and only a still-`queued` request can be
   cancelled.
+- For `cmo_doctrine_set`, compare the requested fields with the effective values in the completed
+  result before relying on a change. `inherit` clears an override; expect the parent's value.
+  If they differ, inspect the target and inheritance with `cmo_doctrine_get` before reissuing.
 - Treat a completed launch, RTB, refuel, attack, cargo, or Special Action request as an accepted
   order whose simulated effect is still asynchronous. Let scenario time advance, then reread the
   affected state.
 
-For an aircraft loadout change during fair play, use the database-default readying behavior. Do
-not set an artificially short `time_to_ready_minutes` or set `ignore_magazines=true`; those are
-author or umpire interventions.
+Before changing a loadout, check that the host has the required stores and there is time to
+rearm. An aircraft's previous loadout is not proof of current availability. Avoid trial orders:
+even an unavailable selection can restart the ready timer. In fair play omit
+`time_to_ready_minutes` and keep `ignore_magazines=false`.
+
+For `cmo_unit_loadout_set`, compare the completed result's `requested_loadout_dbid` with
+`loadout_dbid`. If `verified=false`, keep the actual loadout and `ready_time_seconds` in your
+plan. Do not retry unchanged or assume the requested stores will appear later. Even a matching
+ID does not prove readiness; verify actual weapons and readiness before counting a sortie.
 
 ## Control batches and stop safely
 
@@ -286,8 +310,9 @@ polling or waiting for an exact second. See [scope and examples](mission-workflo
    engagement rules; configure exact target lists only for Strike.
 7. Read effective doctrine and WRA. Apply deliberate mission-level overrides and EMCON only where
    the role requires them.
-8. Read every candidate's readiness, fuel, damage, loadout, sensors, and weapons. Assign main,
-   support, escort, and reserve forces without double-committing them.
+8. [Screen candidates in batches](#build-the-operating-picture) for readiness, fuel, damage,
+   assignment and loadout ID. Request individual loadout or inventory details only where
+   they could change the assignment. Assign forces without double-committing them.
 9. Read the assembled mission and its assigned units. Activate only when all dependencies and the
    decision gate are satisfied.
 10. Read the mission again and report CMO's actual state.
@@ -382,8 +407,12 @@ age, uncertainty, own noise, sensor geometry, and the datum created by weapons o
 - Read the mission again and distinguish requested policy from effective CMO readback.
 - Use `cmo_unit_refuel` to request refueling, optionally selecting one tanker or a set of tanker
   missions, then obtain the final queue result.
-- Treat a completed queue result as order acceptance. Verify whether the receiver actually rendezvoused,
-  refueled, continued, diverted, or returned.
+- Check the whole flight before issuing another refuel order. Other members may already be
+  joining the rendezvous. Verify actual transfer from receiver fuel over time, then confirm
+  whether each aircraft continued, diverted, or returned.
+  A completed queue result confirms order acceptance only. If CMO rejects the order, read
+  `error.details.reason` and reassess the receiver and alternatives before a new order.
+  A rejection is final for that request; do not poll for a transfer or repeat it unchanged.
 - Mission policy does not prove tanker availability or successful transfer. Observe actual tanker
   launches, queueing, bingo state, losses, receiver fuel, and continuation.
 
@@ -458,7 +487,20 @@ enforce from decisions still requiring player judgment.
   `no_new_flights`, the schedule may still have changed. Inspect assignment,
   readiness and mission settings. Never treat a stored time as an actual flight or loop on create.
 - For an existing flight, re-list before indexed `cmo_mission_flight_waypoint_edit`; re-list again
-  after every edit and check route order, timing and support before proceeding.
+  after every edit and check route order, timing and support before proceeding. Pass the
+  listed `index` and matching waypoint GUID without adjusting for unnumbered rows.
+  A row marked `-` in `description` is not itself an editable position. CMO can
+  match an earlier point by type rather than number. If the bridge rejects an
+  ambiguous selection, do not change the index or remove intervening points to
+  force it. Leave the route intact and reassess the plan. For insert
+  and delete, `completed` means the request was processed. Check `result.verified` and
+  `detail`. On an unverified result compare the waypoint GUID sequence; do not retry the
+  same edit or shift the index to see what happens. Refresh only requests recalculation.
+- On an airborne flight, `verified` checks the plan only. Match the next waypoint using the
+  sequence of remaining legs. CMO may treat an insertion immediately before that point as
+  already passed. For a future route change, identify the intended segment still ahead before
+  choosing a waypoint. After time advances, check that the new leg appears on the aircraft
+  and that its actual movement is consistent with the plan. Do not assume an immediate turn.
 - Observe actual launch, transit, station/target timing, abort, and recovery. A stored TOT is a
   plan, not evidence that all elements achieved it.
 
@@ -556,8 +598,8 @@ keep lifecycle unknown; do not interpret absence as running or as permission to 
 - MCP tools absent: enable the plugin and start a new agent task.
 - `CMO_NOT_RUNNING`: start CMO and load the intended scenario.
 - `BRIDGE_NOT_PREPARED`: use [setup.md](setup.md).
-- `SCENARIO_NOT_ADVANCING`: a paused preflight prevents publication. MCP
-  `phase="awaiting_read"` instead means a read was already in progress when polling stopped.
+- `SCENARIO_NOT_ADVANCING`: an early pause check prevented publication, or
+  `phase="awaiting_read"` means the pause was detected while a read was in flight.
   Neither case retries it. Inspect `details.dialog`; do not resubmit. Read the native log cursor when
   available. If CMO may have ended, check `cmo_scenario_end_report_get` before considering any
   time release. For a scenario still in play, use local queue/time tools while paused or preserve the selected rate, inspect

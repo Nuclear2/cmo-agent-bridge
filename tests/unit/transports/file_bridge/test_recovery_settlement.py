@@ -201,6 +201,7 @@ def _response_artifact(
             code=ErrorCode.INDETERMINATE_OUTCOME,
             message="the mutation was already in progress",
             details={
+                "reason": "cannot verify the original change",
                 "ledger_state": "in_progress",
                 "request_id": str(command.request_id),
             },
@@ -858,6 +859,7 @@ async def test_cancel_error_is_artifact_first_r5_quarantine_without_idle_or_clea
                 "reason": "response_without_terminal_settlement",
                 "request_id": str(outcome.command.request_id),
                 "response_code": ErrorCode.INDETERMINATE_OUTCOME.value,
+                "response_reason": "cannot verify the original change",
             },
             "message": "mutation response does not prove a terminal outcome",
         }

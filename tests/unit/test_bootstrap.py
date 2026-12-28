@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sqlite3
 from pathlib import Path
@@ -35,6 +36,11 @@ from cmo_agent_bridge.state.operation_queue import (
 )
 from cmo_agent_bridge.state.request_ledger import RequestLedger, RequestRecord
 from cmo_agent_bridge.state.sqlite import StateDatabase
+from cmo_agent_bridge.transports.file_bridge.process_guard import (
+    ProcessInfo,
+    PsutilCmoProcessInspector,
+)
+from cmo_agent_bridge.transports.file_bridge.transport import FileBridgeTransport
 
 
 _LINEAGE_ID = UUID("33333333-3333-4333-8333-333333333333")
@@ -168,6 +174,42 @@ def test_prepare_deploys_release_bound_runtime_and_builds_application(tmp_path: 
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'operation_queue'"
         ).fetchone()
     assert queue_table == ("operation_queue",)
+
+
+def test_read_waits_for_worker_to_release_the_same_inbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = tmp_path / "LocalAppData"
+    local.mkdir()
+    prepare_bridge(game_root=_game_root(tmp_path), local_app_data=local)
+    runtime = build_application_runtime(local_app_data=local)
+    worker: FileBridgeTransport = cast(Any, runtime.queue_worker)._transport
+    reader: FileBridgeTransport = cast(Any, runtime.application)._transport
+
+    def matching(_self: PsutilCmoProcessInspector, command_exe: Path) -> tuple[ProcessInfo, ...]:
+        assert command_exe == runtime.paths.command_exe
+        return (ProcessInfo(pid=1234, create_time=123.5, executable=command_exe),)
+
+    monkeypatch.setattr(PsutilCmoProcessInspector, "matching_processes", matching)
+
+    async def exercise() -> None:
+        started = asyncio.Event()
+
+        async def read() -> None:
+            started.set()
+            async with reader.session():
+                reader.root_lock.require_acquired()
+
+        async with worker.worker_session(recovery_owner=lambda _: None):
+            pending = asyncio.create_task(read())
+            await started.wait()
+            if pending.done():
+                await pending
+                pytest.fail("read entered while a mutation still owned the inbox")
+            worker.root_lock.require_acquired()
+        await asyncio.wait_for(pending, timeout=2)
+
+    asyncio.run(exercise())
 
 
 def test_build_application_rejects_a_drifted_dispatcher(tmp_path: Path) -> None:

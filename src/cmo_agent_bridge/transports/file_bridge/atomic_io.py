@@ -11,6 +11,7 @@ from cmo_agent_bridge.errors import BridgeError, ErrorCode
 
 
 _SHARING_VIOLATIONS = frozenset({32, 33})
+_ACCESS_DENIED = 5
 _INITIAL_RETRY_DELAY_SECONDS = 0.01
 _MAX_RETRY_DELAY_SECONDS = 0.1
 
@@ -101,7 +102,9 @@ def _attempt_cleanup(
     return primary
 
 
-def atomic_replace_bytes(target: Path, data: bytes, *, retry_seconds: float) -> None:
+def atomic_replace_bytes(
+    target: Path, data: bytes, *, retry_seconds: float, retry_access_denied: bool = False
+) -> None:
     retry_window = _validate_retry_seconds(retry_seconds)
     raw_data = cast(object, data)
     if not isinstance(raw_data, bytes):
@@ -128,19 +131,29 @@ def atomic_replace_bytes(target: Path, data: bytes, *, retry_seconds: float) -> 
 
         deadline = time.monotonic() + retry_window
         delay = _INITIAL_RETRY_DELAY_SECONDS
+        # On Windows an open CMO inbox reader can make os.replace report ACCESS_DENIED.
+        # Only tolerate brief overlap; a persistent denial must still surface as such.
+        denied_retries = 3 if retry_access_denied else 0
         retry_error: OSError | None = None
         replaced = False
         while not replaced:
             if retry_error is not None and time.monotonic() >= deadline:
+                if retry_error.winerror == _ACCESS_DENIED:
+                    raise retry_error
                 raise _sharing_timeout(target_path, retry_window, retry_error) from retry_error
             try:
                 os.replace(temp_path, target_path)
                 replaced = True
             except OSError as error:
-                if getattr(error, "winerror", None) not in _SHARING_VIOLATIONS:
+                winerror = getattr(error, "winerror", None)
+                if winerror == _ACCESS_DENIED and denied_retries:
+                    denied_retries -= 1
+                elif winerror not in _SHARING_VIOLATIONS:
                     raise
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    if winerror == _ACCESS_DENIED:
+                        raise
                     raise _sharing_timeout(target_path, retry_window, error) from error
                 time.sleep(min(delay, remaining))
                 retry_error = error

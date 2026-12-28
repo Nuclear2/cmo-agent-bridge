@@ -22,6 +22,8 @@ from cmo_agent_bridge.operations.observations import (
     ObservedUnit,
     ObservedMission,
     ObservedContact,
+    UnitReadiness,
+    UnitStatusDetails,
 )
 from cmo_agent_bridge.watch import WatchCondition, WatchResult, watch, watch_scope
 
@@ -180,6 +182,24 @@ def test_coverage_distinguishes_in_area_from_operating_and_unknown() -> None:
     assert not missing.complete and missing.operating_in_area is None
     with pytest.raises(BridgeError, match="Mission unavailable"):
         execution_report(obs, "OTHER")
+
+
+def test_support_track_is_not_an_area_even_if_it_looks_like_one() -> None:
+    base = _sample()
+    patrol = base.missions[0]
+    track = patrol.model_copy(
+        update={"mission_class": "support", "track": patrol.area, "area": None, "active": True}
+    )
+    unit = base.units[0].model_copy(update={"operating": True})
+    start = _sample(missions=[track], units=[unit])
+    moved = unit.model_copy(update={"longitude": 177})
+    shifted = track.model_copy(update={"track": [[0, 1], [0, 2]]})
+    finish = _sample(missions=[shifted], units=[moved])
+    report = execution_report(start, "M")
+    assert report.mission.track == patrol.area
+    assert report.progress.operating == 1 and report.progress.operating_in_area is None
+    assert report.progress.coverage_basis == "unknown"
+    assert not compare(start, finish)
 
 
 def test_delta_changes_are_evidence_not_inferences_and_do_not_mask_each_other() -> None:
@@ -353,6 +373,55 @@ async def test_server_previews_without_runtime_and_submits_exactly_one_batch() -
     with pytest.raises(ToolError, match="Circular"):
         await server.call_tool("cmo_plan_apply", bad)
     assert len(host.writes) == 1
+
+
+def test_omitted_ids_are_distinct_from_failed_reads_and_deduplicated() -> None:
+    observations = Observations()
+    scope, _ = observations.resolve(None, ["M"], ["U", "other", "unreadable"])
+    mission = (
+        _sample()
+        .missions[0]
+        .model_copy(
+            update={"assigned_unit_guids": ["U", "other", "member"], "assignment_entries": 3}
+        )
+    )
+    sample = _sample(
+        missions=[mission], missing_unit_guids=["unreadable"], truncated=["units"], unit_count=4
+    )
+    first = observations.record(scope, None, sample)
+    assert first.omitted_unit_guids == ["member", "other"]
+    assert first.missing_unit_guids == ["unreadable"]
+    second = observations.record(scope, sample, _sample())
+    assert second.omitted_unit_guids == [] and "baseline.units" in second.truncated
+
+
+async def test_delta_projection_is_current_per_poll_and_does_not_change_watch_scope() -> None:
+    baseline = _sample()
+    ready = UnitReadiness(ready_time_seconds=12, airborne_time_seconds=None, fuels=[])
+    details = UnitStatusDetails(
+        speed=0.0, heading=90, altitude=0, mission_name="CAP", loadout_dbid=None, readiness=ready
+    )
+    row = baseline.units[0].model_copy(update={"status": details, "ready_seconds": 12})
+    host = _Host(baseline, _sample(units=[row]), baseline, _sample(score=2))
+    server = create_mcp_server(host.port())
+    name = "cmo_situation_delta"
+    first = _data(await server.call_tool(name, {"unit_guids": ["U"]}))
+    assert "unit_status" not in first
+    second = _data(
+        await server.call_tool(name, {"cursor": first["cursor"], "include_unit_status": True})
+    )
+    snapshot = second["unit_status"][0]
+    assert snapshot["unit_guid"] == "U" and "guid" not in snapshot
+    assert snapshot["speed"] == 0 and snapshot["loadout_dbid"] is None
+    assert snapshot["readiness"] == ready.model_dump() and snapshot["fuel_state"] == ""
+    assert second["changes"] == []
+    third = _data(await server.call_tool(name, {"cursor": second["cursor"]}))
+    assert "unit_status" not in third and third["changes"] == []
+    await server.call_tool(
+        "cmo_watch", {"cursor": second["cursor"], "conditions": [{"type": "score_changed"}]}
+    )
+    assert [r.include_unit_status for r in host.reads] == [False, True, False, False]
+    assert all(r.unit_guids == ["U"] for r in host.reads)
 
 
 async def test_mcp_delta_watch_and_execution_share_one_scope_not_one_frozen_snapshot() -> None:

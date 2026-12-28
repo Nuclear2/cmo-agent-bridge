@@ -57,7 +57,10 @@ from cmo_agent_bridge.transports.file_bridge.process_guard import (
     ProcessInfo,
     require_single_instance,
 )
-from cmo_agent_bridge.transports.file_bridge.recovery import RecoveryManager
+from cmo_agent_bridge.transports.file_bridge.recovery import (
+    RecoveryManager,
+    unsettled_response_error,
+)
 from cmo_agent_bridge.transports.file_bridge.response_waiter import ResponseWaiter
 
 
@@ -1226,15 +1229,7 @@ class MutationExchange:
             )
         elif settlement is None and artifact.accepted_response.envelope.error is not None:
             response_error = artifact.accepted_response.envelope.error
-            primary = BridgeError(
-                ErrorCode.INDETERMINATE_OUTCOME,
-                "mutation response does not prove a terminal outcome",
-                {
-                    "request_id": str(validated.request_id),
-                    "reason": "response_without_terminal_settlement",
-                    "response_code": response_error.code.value,
-                },
-            )
+            primary = unsettled_response_error(validated.request_id, response_error)
             self._quarantine_accepted_artifact(state, primary)
             raise primary
         else:
