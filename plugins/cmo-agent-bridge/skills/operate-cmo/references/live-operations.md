@@ -105,7 +105,10 @@ modes, not fixed 30x and 150x multipliers. Do not translate a wall-clock sleep i
 scenario-time advance. Before entering either mode, choose the next scenario-time or
 observable-event checkpoint before the next consequential decision horizon, and set a conservative
 wall-clock interval for rereading scenario time. At that checkpoint, reassess before continuing or
-reduce compression. Never begin an open-ended coarse run.
+reduce compression. Never begin an open-ended coarse run. A watch checks its limit **after**
+sampling; it cannot stop CMO at a specified instant. If a single late sample would matter,
+switch to a fixed rate (codes 0–3: 1x, 2x, 5x, 15x) before entering that window. Allow
+for both the read and any follow-up action. No need to slow routine play with ample margin.
 
 While deliberately paused, plan first and submit independent mutations in intended FIFO order. Use
 `cmo_request_list` to collect every current non-terminal `queued` or `active` UUID, then pass that
@@ -282,8 +285,9 @@ termination.
 
 ## Verify progress during play
 
-Use `cmo_mission_execution_get` for actual activity. Before an action or compression change,
-take a `cmo_situation_delta` checkpoint. Compare again or use `cmo_watch` with event conditions
+Take a `cmo_mission_snapshot` checkpoint for several missions, or `cmo_situation_delta` for
+individual units, before acting or changing compression. For a detailed roster use
+`cmo_mission_execution_get`. Compare again or use `cmo_watch` with event conditions
 and a time budget. Keep its native log cursor separate. Reassess on return; avoid unbounded
 polling or waiting for an exact second. See [scope and examples](mission-workflows.md).
 
@@ -325,7 +329,10 @@ contact into adversary ground truth merely to simplify target assignment.
 1. List observer-side contacts and fetch details for candidates relevant to the objective.
 2. Compare age, uncertainty, classification, emissions, detection history, BDA, and current combat
    relationships. Top-level `age_seconds` is time known. For freshness check each
-   `last_detections[].age_seconds`; an old track can have a recent update.
+   `last_detections[].age_seconds`; an old track can have a recent update. A historical
+   `detector_guid` can outlive the unit and may contain a marker such as a trailing `?`.
+   Preserve it as reported. For orders use a current player roster ID, never a guessed
+   or trimmed historical ID. A marker alone is not proof of a loss.
 3. Distinguish the adversary's most likely behavior, dangerous plausible behavior, and collection
    needed to tell them apart.
 4. Read side posture and effective doctrine. An empty WRA result does not establish permission,

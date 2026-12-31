@@ -989,6 +989,15 @@ class McpRuntimeManager:
                     )
         raise RuntimeError("UI coordination lock unexpectedly suppressed state read")
 
+    async def pause_for_watch(self) -> McpTimeState:
+        # The pause helper already checks run state before invoking the button
+        # and verifies the result. A watch needs no separate "before" snapshot.
+        runtime = await self._ensure_runtime()
+        async with self._ui_gate:
+            async with self._new_ui_lock(runtime):
+                return _time_state(await self._require_ui_controller().pause())
+        raise RuntimeError("UI coordination lock unexpectedly suppressed watch pause")
+
     async def dialog_acknowledge(self, dialog_id: str) -> DialogAcknowledgement:
         runtime = await self._ensure_runtime()
         async with self._ui_gate:

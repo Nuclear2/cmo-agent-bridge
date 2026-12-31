@@ -887,9 +887,12 @@ local function page_and_project(normalized, arguments, fields, operation, read_d
     return Json.object({ items = items, next_cursor = next_cursor })
 end
 
-local function collect_identifiers(value)
+local function collect_identifiers(value, require_all)
     local result = Json.array()
-    for _, item in ipairs(collect(value)) do
+    -- A watch must not turn a broken iterator or a nameless member into
+    -- evidence that a mission is empty. Its caller protects each mission.
+    local items = require_all and value or collect(value)
+    for _, item in pairs(items) do
         local identifier
         if type(item) == "string" or type(item) == "number" then
             identifier = tostring(item)
@@ -901,6 +904,8 @@ local function collect_identifiers(value)
         end
         if identifier ~= "" then
             result[#result + 1] = identifier
+        elseif require_all then
+            return nil
         end
     end
     table.sort(result)

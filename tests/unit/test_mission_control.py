@@ -17,6 +17,8 @@ from cmo_agent_bridge.mcp_server import McpApplicationPort, create_mcp_server
 from cmo_agent_bridge.mission_control import Observations, compare, execution_report, progress
 from cmo_agent_bridge.operations.models import PlanApplyArgs
 from cmo_agent_bridge.operations.observations import (
+    FuelBands,
+    MissionMetrics,
     ObservationArgs,
     ObservationResult,
     ObservedUnit,
@@ -335,12 +337,11 @@ class _Host:
     async def scenario_end_report_get(self) -> SimpleNamespace:
         return SimpleNamespace(snapshot=self.end)
 
-    async def time_set(self, *, state: str) -> SimpleNamespace:
+    async def pause_for_watch(self) -> SimpleNamespace:
         self.pauses += 1
-        assert state == "paused"
         if self.pause_error:
             raise BridgeError(ErrorCode.STATE_CONFLICT, "focus moved")
-        return SimpleNamespace(after=SimpleNamespace(state=state, dialog=None))
+        return SimpleNamespace(state="paused", rate_code=4, dialog=None)
 
     async def message_log_read(self, **kwargs: Any) -> SimpleNamespace:
         self.log_calls.append(kwargs)
@@ -438,6 +439,9 @@ async def test_mcp_delta_watch_and_execution_share_one_scope_not_one_frozen_snap
         },
     )
     assert _data(out)["reason"] == "matched" and _data(out)["pause_verified"] and host.pauses == 1
+    assert 0 <= _data(out)["pause_elapsed_seconds"] <= _data(out)["elapsed_seconds"]
+    assert _data(out)["pause_rate_code"] == 4
+    assert any("last sample" in note for note in _data(out)["warnings"])
     assert _data(out)["matched"][0]["after"] == {"score": 2}
     detail = await server.call_tool(
         "cmo_mission_execution_get", {"mission_guid": "M", "unit_limit": 5}
@@ -447,6 +451,248 @@ async def test_mcp_delta_watch_and_execution_share_one_scope_not_one_frozen_snap
     assert not host.reads[-1].include_contacts and host.reads[-1].unit_limit == 5
     with pytest.raises(ToolError, match="expired"):
         await create_mcp_server(host.port()).call_tool("cmo_situation_delta", {"cursor": cursor})
+
+
+def _summary(
+    at: float, *inside: int | None, active: bool = True, phase: str | None = "active"
+) -> ObservationResult:
+    missions: list[ObservedMission] = []
+    for i, count in enumerate(inside):
+        stats = MissionMetrics(
+            phase=phase,
+            complete=count is not None,
+            observed=4,
+            groups=1,
+            operating=3,
+            operating_unknown=0,
+            operating_in_area=count,
+            returning=1,
+            readying=1,
+            ready_timer_positive=1,
+            damaged=0,
+            damage_unknown=0,
+            fuel_percent=FuelBands(below_25=1, from_25_to_50=1, at_least_50=2, unknown=0),
+            fuel_states={"None": 4},
+            weapon_states={"None": 4},
+            attention=[],
+            attention_omitted=0,
+        )
+        missions.append(
+            ObservedMission(
+                guid=f"M{i}",
+                name="Patrol",
+                mission_class="patrol",
+                active=active,
+                on_station=2,
+                assignment_entries=5,
+                summary=stats,
+            )
+        )
+    return _sample(
+        time_seconds=at,
+        missions=missions,
+        units=[],
+        unit_count=5 * len(inside),
+        summary_groups=len(inside),
+    )
+
+
+async def test_snapshot_mcp_compact_scope_changes_and_watch() -> None:
+    host = _Host(_summary(1, 2, 2), _summary(2, 1, 2), _summary(3, 1, 2))
+    server = create_mcp_server(host.port())
+    t = "cmo_mission_snapshot"
+    initial = _data(await server.call_tool(t, {}))
+    assert initial["baseline"] and not initial["changes"]
+    assert initial["units_seen"] == 8 and initial["groups_seen"] == 2
+    assert initial["contact_summary"]["by_type"] == {"Air": 1}
+    assert initial["mission_summaries"][0]["assigned"] == 4
+    assert not initial["mission_progress"] and "unit_status" not in initial
+    second = _data(await server.call_tool(t, {"cursor": initial["cursor"]}))
+    assert [v["type"] for v in second["changes"]] == ["coverage_changed"]
+    assert second["mission_summaries"][0]["operating_in_area"] == 1
+    watch_args = {
+        "cursor": second["cursor"],
+        "conditions": [
+            {"type": "contact_entered", "contact_type": "Air", "posture": "H"},
+            {"type": "coverage_below", "guid": "M0", "consecutive_samples": 1},
+            {"type": "mission_completed", "guid": "M1"},
+        ],
+    }
+    result = _data(await server.call_tool("cmo_watch", watch_args))
+    assert result["reason"] == "matched" and not result["pause_attempted"]
+    assert result["matched"][0]["guid"] == "M0"
+    assert result["delta"]["mission_summaries"][1]["assigned"] == 4
+    with pytest.raises(ToolError, match="scope changed"):
+        await server.call_tool(t, {"cursor": initial["cursor"], "mission_guids": ["M0"]})
+    with pytest.raises(ToolError, match="mode"):
+        await server.call_tool("cmo_situation_delta", {"cursor": initial["cursor"]})
+    assert len(host.reads) == 3 and all(s.summary_only for s in host.reads)
+    assert not host.writes
+
+
+async def test_coverage_requires_same_patrol_and_distinct_fresh_times() -> None:
+    host = _Host(_summary(1, 1, 2), _summary(1.5, 2, 1), _summary(1.5, 2, 1), _summary(2, 2, 1))
+    result = await _watch(host, conditions=[WatchCondition(type="coverage_below")], pause=True)
+    assert result.reason == "matched" and result.samples == 4
+    assert result.pause_verified and host.pauses == 1
+    assert result.matched[0].guid == "M1"
+    assert result.matched[0].after == {
+        "operating_in_area": 1,
+        "minimum": 2,
+        "consecutive_samples": 2,
+    }
+    assert result.delta and result.delta.mission_summaries
+    assert all(row.summary_only for row in host.reads)
+
+
+async def test_unknown_coverage_is_not_zero_or_a_pause_trigger() -> None:
+    r = await _watch(
+        _Host(_summary(1, 0), _summary(2, None)),
+        conditions=[WatchCondition(type="coverage_below")],
+        pause=True,
+    )
+    assert r.reason == "scope_incomplete" and not r.pause_attempted and not r.matched
+    assert r.delta and r.delta.mission_summaries
+    assert r.delta.mission_summaries[0].assigned is None
+
+
+async def test_inactive_is_not_completed_or_a_patrol_gap() -> None:
+    result = await _watch(
+        _Host(
+            _summary(1, 0, active=False, phase="on_hold"),
+            _summary(2, 0, active=False, phase="completed"),
+        ),
+        conditions=[
+            WatchCondition(type="coverage_below", consecutive_samples=1),
+            WatchCondition(type="mission_completed", guid="M0"),
+        ],
+    )
+    assert result.samples == 2
+    assert [c.type for c in result.matched] == ["mission_completed"]
+    assert result.matched[0].after == {"phase": "completed"}
+
+
+async def test_contact_enters_by_new_track_or_identification_not_existing_matches() -> None:
+    track = _sample().contacts[0]
+    hostile = track.model_copy(update={"posture": "H"})
+    steady = hostile.model_copy(update={"guid": "steady"})
+    missile = hostile.model_copy(update={"guid": "missile", "type": "Missile"})
+    new = hostile.model_copy(update={"guid": "new"})
+    host = _Host(
+        _sample(contacts=[track, steady]),
+        _sample(time_seconds=102, contacts=[track, steady, missile]),
+        _sample(time_seconds=103, contacts=[hostile, new, steady, missile]),
+    )
+    condition = WatchCondition(type="contact_entered", contact_type="air", posture="H")
+    result = await _watch(host, conditions=[condition])
+    assert result.samples == 3 and result.reason == "matched"
+    assert [c.guid for c in result.matched] == ["C", "new"]
+    assert result.matched[0].before["posture"] == "U"
+    assert result.matched[1].before == {}
+    assert all(not s.summary_only for s in host.reads)
+
+
+async def test_overlapping_contact_filters_return_each_track_once() -> None:
+    track = _sample().contacts[0]
+    hostile = track.model_copy(update={"posture": "H"})
+    new = hostile.model_copy(update={"guid": "new"})
+    result = await _watch(
+        _Host(_sample(time_seconds=101, contacts=[hostile, new])),
+        start=_sample(contacts=[track]),
+        conditions=[
+            WatchCondition(type="contact_entered", contact_type="Air"),
+            WatchCondition(type="contact_entered", posture="H"),
+        ],
+    )
+    # The earlier Air match must not hide a posture change. A fresh hostile Air
+    # track enters both filters, but is still one contact in the evidence.
+    assert [c.guid for c in result.matched] == ["C", "new"]
+    assert result.matched[0].before["posture"] == "U"
+
+
+async def test_contact_missing_from_truncated_baseline_is_not_a_new_contact() -> None:
+    r = await _watch(
+        _Host(_sample(time_seconds=103)),
+        start=_sample(contacts=[], truncated=["contacts"]),
+        conditions=[WatchCondition(type="contact_entered", contact_type="Air")],
+    )
+    assert not r.matched and r.reason == "simulation_limit"
+
+
+async def test_operating_threshold_is_strict_and_distinct_from_station_count() -> None:
+    conditions = [WatchCondition(type="operating_below", guid="M0", minimum=3)]
+    host = _Host(_summary(1, 0), _summary(3, 0))
+    r = await _watch(host, conditions=conditions)
+    assert not r.matched and r.reason == "simulation_limit"
+    assert all(s.mission_guids == ["M0"] for s in host.reads)
+    r = await _watch(
+        _Host(_summary(1, 0), _summary(2, 0)),
+        conditions=[WatchCondition(type="operating_below", guid="M0", minimum=4)],
+    )
+    assert r.reason == "matched" and r.matched[0].after["operating"] == 3
+
+
+async def test_threshold_streak_restarts_on_retask_or_disabled_patrol() -> None:
+    changed = _summary(2, 1)
+    changed.missions[0] = changed.missions[0].model_copy(update={"on_station": 3})
+    r = await _watch(
+        _Host(_summary(1, 1), changed, _summary(2.5, 1, active=False), _summary(3, 1)),
+        conditions=[WatchCondition(type="coverage_below")],
+    )
+    assert r.reason == "simulation_limit" and not r.matched
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        {"type": "contact_entered"},
+        {"type": "contact_entered", "contact_type": "   ", "posture": "H"},
+        {"type": "contact_entered", "posture": "enemy"},
+        {"type": "new_contact", "posture": "H"},
+        {"type": "mission_completed"},
+        {"type": "mission_completed", "guid": "M0", "consecutive_samples": 2},
+        {"type": "coverage_below", "minimum": 0},
+        {"type": "coverage_below", "minimum": True},
+        {"type": "coverage_below", "consecutive_samples": 33},
+        {"type": "operating_below"},
+    ],
+)
+def test_signal_parameters_rejected_before_polling(condition: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        WatchCondition.model_validate(condition)
+
+
+def test_snapshot_watch_scope_auto_focus_is_not_applied_to_global_conditions() -> None:
+    scoped = WatchCondition(type="mission_completed", guid="M0")
+    global_condition = WatchCondition(type="coverage_below")
+    cache = Observations()
+    cursor = cache.record(ObservationArgs(summary_only=True), None, _summary(1, 2)).cursor
+    for token, conditions in [(None, [scoped, global_condition]), (cursor, [scoped])]:
+        scope, _ = watch_scope(cache, token, None, None, conditions)
+        assert scope.summary_only and not scope.mission_guids
+    with pytest.raises(BridgeError, match="outside snapshot"):
+        watch_scope(cache, None, ["other"], None, [scoped])
+    with pytest.raises(BridgeError, match="individual units"):
+        watch_scope(cache, None, None, ["U"], [global_condition])
+
+
+async def test_completed_patrol_can_still_have_active_flag_but_must_not_trigger_a_gap() -> None:
+    # Steam 1900.27 can keep isactive=true after its elapsed completion trigger.
+    # Conversely an ordinary active mission may report OnHold while it flies.
+    r = await _watch(
+        _Host(_summary(1, 0, phase="completed")),
+        conditions=[
+            WatchCondition(type="mission_completed", guid="M0"),
+            WatchCondition(type="coverage_below", consecutive_samples=1),
+            WatchCondition(type="operating_below", minimum=4, consecutive_samples=1),
+        ],
+    )
+    assert [hit.type for hit in r.matched] == ["mission_completed"]
+    r = await _watch(
+        _Host(_summary(1, 0, phase="on_hold")),
+        conditions=[WatchCondition(type="coverage_below", consecutive_samples=1)],
+    )
+    assert [hit.type for hit in r.matched] == ["coverage_below"]
 
 
 async def _watch(
@@ -516,6 +762,22 @@ async def test_watch_reasons_preserve_only_comparable_deltas() -> None:
     missing.pause_error = True
     hit = await _watch(missing, start=_sample(), pause=True)
     assert hit.reason == "matched" and hit.pause_attempted and hit.pause_verified is False
+    assert still_valid.pause_elapsed_seconds is None and still_valid.pause_rate_code is None
+    assert hit.pause_elapsed_seconds is not None and hit.pause_rate_code is None
+
+
+async def test_pause_does_not_extrapolate_a_simulation_timestamp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _Host(_sample(score=2, time_seconds=116))
+    # A slow UI transition follows a fresh sample; no game read is possible after pause.
+    monkeypatch.setattr("cmo_agent_bridge.watch.monotonic", lambda: 18.5 if host.pauses else 10.0)
+    hit = await _watch(host, start=_sample(time_seconds=100), pause=True)
+    assert hit.reason == "matched" and hit.pause_verified and hit.pause_rate_code == 4
+    assert hit.pause_elapsed_seconds == 8.5
+    assert hit.delta and hit.delta.time_seconds == 116
+    assert hit.simulation_seconds == 16 and hit.simulation_overshoot_seconds == 14
+    assert len(host.reads) == 1 and host.pauses == 1
 
 
 async def test_watch_returns_without_background_reader_at_timeout() -> None:

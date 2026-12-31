@@ -86,8 +86,9 @@ Read only the relevant guide, before doing that work:
 
 - Keep current compression for routine play. Use 1x when latency matters; pause sparingly for a
   complex opening, phase transition or critical commitment. Prefer a queued rate change while
-  running. Only host time controls can release a pause. Set a checkpoint before coarse modes
-  4/5; they are CPU-driven slices, not fixed multipliers. Reassess after overshoot.
+  running. Only host time controls can release a pause. Use fixed rates 0–3 (1–15x) if
+  missing the next decision window would matter. Coarse modes 4/5 are CPU-driven: even
+  the first poll can pass the checkpoint. Use them for long gaps and reassess on return.
 - Plan from the observed picture, not assumed enemy positions. A file is enough to draft points
   and timings, not to execute. Match scenario, player and affected IDs against live state before
   using a draft. Build missions inactive, inspect assignments, geometry, readiness, logistics and
@@ -138,6 +139,13 @@ Read only the relevant guide, before doing that work:
 
 ## Observe execution
 
+- For several missions or a large roster, start with `cmo_mission_snapshot`. Compare
+  `mission_summaries` at one game time, then drill into specific `attention` unit IDs.
+  Unknown or incomplete coverage is not zero. Pass this cursor to the same tool or to
+  `cmo_watch` for new/reclassified contacts (`contact_entered`), sustained shortfalls
+  (`coverage_below`, `operating_below`) or a specific planner phase (`mission_completed`).
+  Use [these examples](references/mission-workflows.md) to choose thresholds and scope.
+
 - Check a mission with `cmo_mission_execution_get`: assigned, operating and inside the area
   are different. Prefer `progress` over raw assignment entries, which can include groups.
 - For both changes and current positions, fuel tanks and timers, use one focused
@@ -145,7 +153,7 @@ Read only the relevant guide, before doing that work:
   `cmo_unit_operational_status_batch(include_readiness=true)`. Avoid a second poll for the
   same information. For movement or fuel burn compare samples by `unit_guid` and `time_seconds`,
   even when `changes=[]`. Check `omitted_unit_guids` for overflow before assuming complete coverage.
-- Before an order or advancing time, establish a focused `cmo_situation_delta` baseline.
+- For individual events, establish a focused `cmo_situation_delta` baseline before acting.
   Reuse its cursor to see changes, or pass it to `cmo_watch` for a bounded wait during play.
   Use mission focus to track changing membership and coverage; use a short unit list for
   frequent checks on specific aircraft. Pass a separate native `message_cursor` only with a
@@ -153,7 +161,9 @@ Read only the relevant guide, before doing that work:
   Keep the full log's cursor independent: `message_cursor` skips nonmatches; replay this
   scan with `log_replay_cursor`. A message-only match has `matched=[]`. Read the whole
   line: `HIT: Missed` can describe a near miss, not a direct hit.
-  Default to no automatic pause. Watches can overshoot or miss brief events. A lost contact
+  Default to no automatic pause. `pause_verified` confirms a stop, **not** a snapshot at
+  that stop. At high speed check newer messages while paused, then refresh at 1x when
+  resuming before time-sensitive orders. Watches can miss brief events. A lost contact
   does not establish a kill. See [examples and limits](references/mission-workflows.md).
 
 ## Handle an unexpected stop

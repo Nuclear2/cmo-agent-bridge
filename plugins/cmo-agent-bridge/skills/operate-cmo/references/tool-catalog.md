@@ -102,8 +102,9 @@ See [workflow examples](mission-workflows.md). Use these tools for the verified 
 | `cmo_plan_preview` | Offline, no queue | Checks plan structure, aliases and thresholds; no live validation. |
 | `cmo_plan_apply` | One durable mutation | Same input; creates 1–8 new missions. Can stop partway. Check `result.verified` and per-step results. |
 | `cmo_mission_execution_get` | Live read | Page through actual members. Use `progress` to avoid double-counting groups. Support reports an ordered `mission.track`, not polygon coverage. |
+| `cmo_mission_snapshot` | Live read | Compare player missions and contacts in one poll. Omit filters for up to 24 missions or name up to 8. At most 512 distinct member lookups, subject to byte limits. Check `complete`, `truncated`, `unavailable` and `attention`. Use this cursor for summary watches. |
 | `cmo_situation_delta` | Live read | Reuse the cursor with the same scope. Add `include_unit_status=true` to compare motion and tanks by `unit_guid` even without events. Explicit IDs first; check `omitted_unit_guids`. Restart baseline after reload or scope change. |
-| `cmo_watch` | Bounded live observation | OR of sampled changes. Only explicit `pause_on_match` requests a pause. Use `message_cursor` only with `scenario_message`; it advances past nonmatches. Use `log_replay_cursor` for full-log replay. Check `messages` and `dialog` even if `matched` is empty. |
+| `cmo_watch` | Bounded live observation | OR of changes, `contact_entered`, `coverage_below`, `operating_below` or `mission_completed`. See [conditions and cursors](mission-workflows.md). Only explicit `pause_on_match` requests a pause. Use `message_cursor` only with `scenario_message`; it advances past nonmatches. Use `log_replay_cursor` for full-log replay. Check `messages` and `dialog` even if `matched` is empty. |
 
 ## Durable queue tools
 
@@ -204,7 +205,7 @@ All tools in this section are `CURRENT`. Their information use still depends on 
 | `cmo_unit_inventory_get` | unit GUID | Read sensors, mounts, magazines, cargo, and component or weapon state |
 | `cmo_unit_engagement_options_get` | observing side GUID, attacker unit GUID, contact GUID; optional weapon DBID, mount DBID, quantity | Screen all carried weapons or one intended salvo against immediate loadout/mount quantity, observer-side contact domain and geometry, and nominal database range; `appears_possible` is not a complete firing solution |
 | `cmo_contact_list` | observing side, filters, paging | Browse contacts exactly as one side observes them |
-| `cmo_contact_get` | observing side, contact GUID | Read classification, uncertainty, detections, emissions and BDA. Top-level `age_seconds` is time known; `last_detections[].age_seconds` is time since each detection. |
+| `cmo_contact_get` | observing side, contact GUID | Read classification, uncertainty, detections, emissions and BDA. Top-level `age_seconds` is time known; `last_detections[].age_seconds` is time since each detection. Historical `detector_guid` values can include `?`; get live IDs from the player roster. |
 | `cmo_contact_weapon_allocations_get` | observing side, contact GUID | Inspect allocations already made against one contact |
 | `cmo_mission_list` | one side selector, class/category filters, paging | Detailed settings, 8 per page by default. Follow `next_cursor`. For a quick player-side index use `cmo_situation_get.missions`; for one mission use `cmo_mission_get`. |
 | `cmo_mission_get` | one side selector, mission GUID or name | Read category, parent/children, class, assignments, targets, zones, schedule, AAR, and supported options |

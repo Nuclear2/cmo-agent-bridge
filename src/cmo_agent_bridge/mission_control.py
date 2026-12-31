@@ -11,6 +11,7 @@ from pydantic import Field
 from cmo_agent_bridge.errors import BridgeError, ErrorCode
 from cmo_agent_bridge.operations.models import PlanApplyArgs
 from cmo_agent_bridge.operations.observations import (
+    MissionMetrics,
     ObservationArgs,
     ObservationResult,
     ObservedMission,
@@ -227,14 +228,50 @@ EventKind: TypeAlias = Literal[
     "coverage_changed",
 ]
 EventValue: TypeAlias = str | int | float | bool | list[str] | None
+SignalKind: TypeAlias = Literal[
+    "contact_entered", "coverage_below", "operating_below", "mission_completed"
+]
 
 
 class Change(Contract):
-    type: EventKind
+    type: EventKind | SignalKind
     guid: str
     name: str
     before: dict[str, EventValue] = Field(default_factory=dict)
     after: dict[str, EventValue] = Field(default_factory=dict)
+
+
+class MissionSummary(MissionMetrics):
+    mission_guid: str
+    name: str
+    mission_class: str
+    active: bool | None
+    requested_on_station: int | None
+    assigned: int | None = Field(
+        description="Individual members excluding groups; null if incomplete."
+    )
+
+
+class ContactSummary(Contract):
+    complete: bool
+    by_type: dict[str, int]
+    by_posture: dict[str, int]
+
+
+def mission_summaries(sample: ObservationResult) -> list[MissionSummary]:
+    return [
+        MissionSummary(
+            mission_guid=m.guid,
+            name=m.name,
+            mission_class=m.mission_class,
+            active=m.active,
+            requested_on_station=m.on_station,
+            assigned=m.summary.observed if m.summary.complete else None,
+            **m.summary.model_dump(),
+        )
+        for m in sample.missions
+        if m.summary is not None
+    ]
 
 
 class SituationDelta(Contract):
@@ -252,6 +289,10 @@ class SituationDelta(Contract):
     groups_seen: int
     unit_status: list[UnitSnapshot] | None = Field(default=None, exclude_if=lambda v: v is None)
     mission_progress: list[MissionProgress]
+    mission_summaries: list[MissionSummary] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    contact_summary: ContactSummary | None = Field(default=None, exclude_if=lambda v: v is None)
     changes: list[Change]
     change_count: int
     truncated: list[str]
@@ -334,6 +375,13 @@ def compare(old: ObservationResult, new: ObservationResult) -> list[Change]:
                 changes.append(
                     Change(type="contact_lost", guid=c.guid, name=c.name, before=c.model_dump())
                 )
+
+    def settings(row: ObservedMission) -> dict[str, EventValue]:
+        fields = row.model_dump(exclude={"area", "track", "summary"})
+        if row.summary:
+            fields["phase"] = row.summary.phase
+        return fields
+
     previous_missions = {m.guid: m for m in old.missions}
     current_missions = {m.guid: m for m in new.missions}
     for m in new.missions:
@@ -343,19 +391,23 @@ def compare(old: ObservationResult, new: ObservationResult) -> list[Change]:
                 "mission_status_changed",
                 m.guid,
                 m.name,
-                prior.model_dump(exclude={"area", "track"}),
-                m.model_dump(exclude={"area", "track"}),
+                settings(prior),
+                settings(m),
             )
-            if prior.assigned_unit_guids is not None and m.assigned_unit_guids is not None:
+            if prior.summary and m.summary:
+                a, b = prior.summary, m.summary
+            elif prior.assigned_unit_guids is not None and m.assigned_unit_guids is not None:
                 a, b = progress(prior, old), progress(m, new)
-                if a.complete and b.complete and not (a.operating_unknown or b.operating_unknown):
-                    changed(
-                        "coverage_changed",
-                        m.guid,
-                        m.name,
-                        {"operating": a.operating, "operating_in_area": a.operating_in_area},
-                        {"operating": b.operating, "operating_in_area": b.operating_in_area},
-                    )
+            else:
+                continue
+            if a.complete and b.complete and not (a.operating_unknown or b.operating_unknown):
+                changed(
+                    "coverage_changed",
+                    m.guid,
+                    m.name,
+                    {"operating": a.operating, "operating_in_area": a.operating_in_area},
+                    {"operating": b.operating, "operating_in_area": b.operating_in_area},
+                )
         elif complete(old, "missions"):
             changes.append(
                 Change(
@@ -435,16 +487,31 @@ class Observations:
         self._samples: OrderedDict[str, tuple[ObservationArgs, ObservationResult]] = OrderedDict()
 
     def resolve(
-        self, cursor: str | None, missions: list[str] | None, units: list[str] | None
+        self,
+        cursor: str | None,
+        missions: list[str] | None,
+        units: list[str] | None,
+        *,
+        summary_only: bool | None = None,
     ) -> tuple[ObservationArgs, ObservationResult | None]:
         if cursor is None:
-            return ObservationArgs(mission_guids=missions or [], unit_guids=units or []), None
+            return ObservationArgs(
+                mission_guids=missions or [],
+                unit_guids=units or [],
+                summary_only=bool(summary_only),
+            ), None
         if cursor not in self._samples:
             raise BridgeError(
                 ErrorCode.INVALID_ARGUMENT,
                 "Unknown or expired observation cursor. Omit it for a new baseline.",
             )
         scope, before = self._samples[cursor]
+        if summary_only is not None and summary_only != scope.summary_only:
+            raise BridgeError(
+                ErrorCode.INVALID_ARGUMENT,
+                "Different observation mode. Use a mission snapshot cursor for summaries "
+                "or a situation delta cursor for individual units. Omit cursor for a new baseline.",
+            )
         if (missions is not None and missions != scope.mission_guids) or (
             units is not None and units != scope.unit_guids
         ):
@@ -481,6 +548,18 @@ class Observations:
         self._samples[cursor] = scope, sample
         while len(self._samples) > 32:
             self._samples.popitem(last=False)
+        contacts = None
+        if scope.summary_only:
+            contacts = ContactSummary(
+                complete="contacts" not in sample.unavailable + sample.truncated,
+                by_type=dict(Counter(c.type or "unknown" for c in sample.contacts)),
+                by_posture=dict(Counter(c.posture or "unknown" for c in sample.contacts)),
+            )
+            groups = sample.summary_groups or 0
+            units = sample.unit_count - groups
+        else:
+            groups = sum(u.type.casefold() == "group" for u in sample.units)
+            units = len(sample.units) - groups
         truncated = list(sample.truncated)
         unavailable = list(sample.unavailable)
         if before:
@@ -499,15 +578,19 @@ class Observations:
             score=sample.score,
             contacts_seen=len(sample.contacts),
             missions_seen=len(sample.missions),
-            units_seen=sum(u.type.casefold() != "group" for u in sample.units),
-            groups_seen=sum(u.type.casefold() == "group" for u in sample.units),
+            units_seen=units,
+            groups_seen=groups,
+            mission_summaries=mission_summaries(sample) if scope.summary_only else None,
+            contact_summary=contacts,
             unit_status=status,
             omitted_unit_guids=sorted(omitted),
             changes=changes[:limit],
             change_count=len(changes),
             mission_progress=[
                 progress(m, sample) for m in sample.missions if m.guid in scope.mission_guids
-            ],
+            ]
+            if not scope.summary_only
+            else [],
             truncated=truncated,
             unavailable=unavailable,
             missing_unit_guids=sample.missing_unit_guids,

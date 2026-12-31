@@ -16,11 +16,16 @@ class ObservationArgs(Contract):
     unit_guids: list[WorkflowId] = Field(default_factory=list, max_length=32)
     include_contacts: bool = True
     include_unit_status: bool = False
+    summary_only: bool = False
     unit_offset: int = Field(default=0, ge=0)
     unit_limit: int = Field(default=32, ge=1, le=32)
 
     @model_validator(mode="after")
     def distinct(self) -> Self:
+        if self.summary_only and (
+            self.unit_guids or self.include_unit_status or self.unit_offset or self.unit_limit != 32
+        ):
+            raise ValueError("Mission summaries do not take individual units or detail pages")
         for ids in (self.mission_guids, self.unit_guids):
             if len({item.casefold() for item in ids}) != len(ids):
                 raise ValueError("Duplicate observation IDs")
@@ -104,6 +109,44 @@ class UnitSnapshot(_UnitState, UnitStatusDetails):
         return cls(unit_guid=unit.guid, **values, **unit.status.model_dump())
 
 
+class UnitFlag(Contract):
+    unit_guid: str
+    reasons: list[
+        Literal["unavailable", "damaged", "low_fuel", "fuel_state", "weapon_state", "rtb"]
+    ]
+
+
+class FuelBands(Contract):
+    below_25: int
+    from_25_to_50: int
+    at_least_50: int
+    unknown: int
+
+
+class MissionMetrics(Contract):
+    """One Lua callback. Counts cover observed non-group members unless noted."""
+
+    phase: str | None = Field(description="Operation Planner phase, not a victory assessment.")
+    complete: bool = Field(description="Roster was fully resolved, not mission completion.")
+    observed: int
+    groups: int
+    operating: int
+    operating_unknown: int
+    operating_in_area: int | None = Field(
+        description="CMO inArea for operating members. Unknown or a support track: null."
+    )
+    returning: int = Field(description="Operating members with a reported RTB state.")
+    readying: int
+    ready_timer_positive: int
+    damaged: int
+    damage_unknown: int
+    fuel_percent: FuelBands
+    fuel_states: dict[str, int]
+    weapon_states: dict[str, int]
+    attention: list[UnitFlag]
+    attention_omitted: int
+
+
 class ObservedMission(Contract):
     guid: str
     name: str
@@ -112,6 +155,7 @@ class ObservedMission(Contract):
     assignment_entries: int | None = Field(
         description="Raw CMO UnitList length, including group containers; use progress.assigned for members."
     )
+    summary: MissionMetrics | None = Field(default=None, exclude_if=lambda v: v is None)
     assigned_unit_guids: list[str] | None = None
     flight_count: int | None = None
     flight_size: int | None = None
@@ -144,4 +188,5 @@ class ObservationResult(Contract):
     truncated: list[str]
     unavailable: list[str]
     unit_count: int
+    summary_groups: int | None = Field(default=None, exclude_if=lambda v: v is None)
     next_unit_offset: int | None

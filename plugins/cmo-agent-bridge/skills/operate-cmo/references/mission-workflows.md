@@ -78,8 +78,72 @@ Use `cmo_mission_execution_get(mission_guid=...)` during a running window. Compa
   compare `mission.track` (when available) and the remaining unit course with successive
   positions. `operating_in_area=null` is expected for a track; do not treat it as zero or
   a reason to reassign units. An operating count can still change.
-  If a mission appears stalled, examine timings, dependencies, actual loadouts and readiness,
-  not just the acceptance of the initial command.
+  If a mission appears stalled, examine timings, dependencies, actual loadouts and readiness.
+  If operating count stays flat despite a higher `on_station` setting and available members,
+  read `one_third_rule` via `cmo_mission_get`. Review the intended rotation before changing
+  it; a verified setting does not guarantee that many launches. Check again after transit.
+
+## Supervise several missions at once
+
+While running, start with `cmo_mission_snapshot({})` for the player side, especially where
+more than 32 members would need several detail polls. Each call samples one game time.
+The first is a baseline; pass its `cursor` to the same tool for contact and mission changes.
+Read the current rows even without changes. Use a separate detail baseline for unit events.
+
+- `mission_summaries` counts individual members. Groups are separate. A member listed on
+  two missions counts on both; top-level `units_seen` counts the member once. `assigned` is
+  null for an incomplete roster. Do not add overlapping states: an aircraft can be operating,
+  inside the area and returning at the same time. A positive timer need not mean Readying.
+  A landed unit can retain an RTB state label. Confirm `operating` before counting it as returning.
+- `operating_in_area` uses CMO area membership; null means no count. Support tracks do not
+  define an area. `fuel_percent` groups units by remaining fraction (<25%, 25–<50%, ≥50%).
+  Mixed fuel types or unusable readings are unknown. `weapon_states` are CMO labels, not
+  ammo counts; "None" alone tells you nothing about remaining rounds. Use `attention` IDs
+  (8 per mission, see `attention_omitted`) as leads for detail queries, not automatic orders.
+- Check `contact_summary.complete`, `truncated` and `unavailable`. Global limits are 24 missions
+  and 512 distinct member lookups including groups, also subject to a byte budget. Narrow with
+  `mission_guids` (up to 8) on a fresh baseline; page a single huge roster with
+  `cmo_mission_execution_get`. Missing evidence is not a loss or zero coverage.
+
+Example `cmo_watch` input with the snapshot cursor and an actual mission GUID:
+
+```json
+{
+  "cursor": "SNAPSHOT_CURSOR",
+  "conditions": [
+    {"type":"contact_entered","contact_type":"Air","posture":"H"},
+    {"type":"coverage_below","consecutive_samples":2},
+    {"type":"mission_completed","guid":"MISSION_GUID"}
+  ],
+  "max_simulation_seconds":7200, "timeout_seconds":45, "pause_on_match":false
+}
+```
+
+- First match wins (OR). `contact_entered` matches a newly seen or reclassified track
+  entering the filter, not an existing match at baseline. Provide type, posture or both
+  (AND). Use the observed type, not a platform name; H hostile, U unfriendly, N neutral,
+  F friendly, X unknown. Add `guid` to follow one track. Overlapping `contact_entered`
+  rules return a single match per track in the sample.
+- `coverage_below` counts operating members in an active patrol area against its positive
+  `on_station` or an explicit `minimum`. `operating_below` needs `minimum` and counts all
+  operating members of active missions, including non-patrol tasks. Both mean strictly less
+  than a number of individuals, not flights. Use `guid` for one mission. The default is two
+  consecutive samples at distinct game times for the same mission and threshold **within
+  this call**. The incoming checkpoint does not count. Consider launch and transit time
+  before deciding a shortfall warrants action. An incomplete count cannot trigger a pause.
+- `mission_completed` requires a GUID. It can match the first fresh sample if the planner
+  already reports Completed. Inactive, on hold and no flights are not completion. The
+  planner phase is independent of the mission switch: a flying mission can show OnHold;
+  Completed suppresses both shortfall rules even if `active=true`. Check actual trigger
+  readback in `cmo_operation_get`; CMO can ignore a direct phase assignment.
+- Mission thresholds and completion need a snapshot cursor or no cursor. Without one, name
+  up to eight missions in the conditions or omit the patrol GUID to watch all. Do not mix
+  individual unit events with summary rules. Use a new baseline when changing scope.
+- Inspect `reason`, `matched`, `delta`, warnings and actual elapsed simulation time. For
+  `scope_incomplete` narrow the selection or check missing inputs. A wall limit (at most
+  90 seconds) can return before the simulation limit. If continuing, use `delta.cursor`
+  with the **remaining** simulation budget. Do not silently restart a two-hour deadline.
+
 
 ## Compare a checkpoint or wait for a change
 
@@ -156,7 +220,11 @@ Example `cmo_watch` input after a mission-focused baseline:
   never resumes, changes rate, or runs after return. Each comparison takes time. A short
   event can go unseen. Neither timeout nor simulation limit proves nothing happened.
   The simulation budget counts from the supplied checkpoint or first sample. A match can
-  already be past the limit; check `simulation_overshoot_seconds` and reassess at the returned time.
+  already be past the limit. `simulation_overshoot_seconds` ends at the **last sample**,
+  not when CMO subsequently stops. `pause_elapsed_seconds` is wall time spent requesting
+  and verifying pause; never multiply it by `pause_rate_code` to infer the stop time.
+  Read newer player messages without resuming. If the gap matters, refresh at 1x when
+  resuming before relying on old contacts or coverage. A log timestamp is not a clock.
 - Continue with the latest `delta.cursor` and `message_cursor` if provided. Check
   `truncated`, `unavailable`, missing IDs and `change_count`. Narrow an incomplete watch
   or read the dedicated lists. A vanished track is not a confirmed kill. Only the last 32

@@ -1009,6 +1009,23 @@ async def test_time_get_and_idempotent_time_set_only_read_verified_state(
 
 
 @pytest.mark.asyncio
+async def test_watch_pause_uses_one_verified_controller_action_without_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _FakeUiTimeController(_ui_state(SimulationRunState.RUNNING, TimeRate.X15))
+    manager, _, _ = _manager(tmp_path, monkeypatch, controller=controller)
+    paused = await manager.pause_for_watch()
+    assert paused.state is SimulationRunState.PAUSED
+    assert paused.rate_code == TimeRate.X15.value
+    assert controller.calls == [("pause", None)]
+
+    controller.pause_error = BridgeError(ErrorCode.STATE_CONFLICT, "state changed")
+    with pytest.raises(BridgeError, match="state changed"):
+        await manager.pause_for_watch()
+    assert controller.calls == [("pause", None), ("pause", None)]
+
+
+@pytest.mark.asyncio
 async def test_time_set_pauses_before_rate_change_and_reads_back_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

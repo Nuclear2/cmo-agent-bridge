@@ -149,7 +149,7 @@
     "expose_mcp": true,
     "trusted_fields": [],
     "invariant_ids": [],
-    "arguments_ast": {"type": "object", "properties": {"mission_guids": {"type": "array", "items": {"type": "string", "min_length": 1, "max_length": 96}, "max_items": 8, "unique_items": true}, "unit_guids": {"type": "array", "items": {"type": "string", "min_length": 1, "max_length": 96}, "max_items": 32, "unique_items": true}, "include_contacts": {"type": "boolean"}, "include_unit_status": {"type": "boolean"}, "unit_offset": {"type": "integer", "minimum": 0}, "unit_limit": {"type": "integer", "minimum": 1, "maximum": 32}}, "required": [], "no_extra_fields": true}
+    "arguments_ast": {"type": "object", "properties": {"mission_guids": {"type": "array", "items": {"type": "string", "min_length": 1, "max_length": 96}, "max_items": 8, "unique_items": true}, "unit_guids": {"type": "array", "items": {"type": "string", "min_length": 1, "max_length": 96}, "max_items": 32, "unique_items": true}, "include_contacts": {"type": "boolean"}, "include_unit_status": {"type": "boolean"}, "summary_only": {"type": "boolean"}, "unit_offset": {"type": "integer", "minimum": 0}, "unit_limit": {"type": "integer", "minimum": 1, "maximum": 32}}, "required": [], "no_extra_fields": true}
   },
   {
     "name": "plan.apply",

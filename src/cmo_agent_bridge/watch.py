@@ -14,10 +14,15 @@ from cmo_agent_bridge.mission_control import (
     Change,
     EventKind,
     Observations,
+    SignalKind,
     SituationDelta,
     compare,
 )
-from cmo_agent_bridge.operations.observations import ObservationArgs, ObservationResult
+from cmo_agent_bridge.operations.observations import (
+    ObservationArgs,
+    ObservationResult,
+    ObservedContact,
+)
 from cmo_agent_bridge.operations.observations import WorkflowId as Id
 from cmo_agent_bridge.operations.planning import Contract
 from cmo_agent_bridge.ui_time import UiDialog
@@ -26,9 +31,37 @@ if TYPE_CHECKING:
     from cmo_agent_bridge.mcp_server import McpApplicationPort
 
 
+_LEVELS = {"coverage_below", "operating_below"}
+_SUMMARY = _LEVELS | {"mission_completed"}
+
+
 class WatchCondition(Contract):
-    type: EventKind | Literal["scenario_message", "scenario_ended"]
+    type: EventKind | SignalKind | Literal["scenario_message", "scenario_ended"]
     guid: Id | None = Field(default=None, description="Optional object GUID for this change.")
+    minimum: int | None = Field(
+        default=None,
+        ge=1,
+        description="Individual units, strict <. Required for operating_below; "
+        "coverage_below defaults to each active patrol's positive on_station setting.",
+    )
+    consecutive_samples: int | None = Field(
+        default=None,
+        ge=1,
+        le=32,
+        description="Only coverage_below or operating_below. Default 2 fresh samples "
+        "at different simulation times for the same active mission within this watch.",
+    )
+    contact_type: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=96,
+        description="Only contact_entered. Exact observed type, e.g. Air or Surface, case-insensitive.",
+    )
+    posture: Literal["H", "U", "N", "F", "X"] | None = Field(
+        default=None,
+        description="Only contact_entered. Player-observed H hostile, U unfriendly, "
+        "N neutral, F friendly, X unknown.",
+    )
     contains: str | None = Field(
         default=None,
         min_length=1,
@@ -38,6 +71,21 @@ class WatchCondition(Contract):
 
     @model_validator(mode="after")
     def validate_filter(self) -> Self:
+        if self.type not in _LEVELS and (
+            self.minimum is not None or self.consecutive_samples is not None
+        ):
+            raise ValueError("Only coverage_below or operating_below accepts a sample threshold")
+        if self.type == "operating_below" and self.minimum is None:
+            raise ValueError("operating_below requires minimum")
+        if self.type == "mission_completed" and not self.guid:
+            raise ValueError("mission_completed requires a mission guid")
+        if self.type == "contact_entered":
+            if self.contact_type is not None and not self.contact_type.strip():
+                raise ValueError("contact_type cannot be blank")
+            if not self.posture and not self.contact_type:
+                raise ValueError("contact_entered needs contact_type or posture")
+        elif self.posture or self.contact_type:
+            raise ValueError("Only contact_entered accepts contact_type or posture")
         if self.type != "scenario_message" and self.contains is not None:
             raise ValueError("Only scenario_message accepts contains")
         if self.type in {"scenario_message", "scenario_ended", "score_changed"} and self.guid:
@@ -75,11 +123,12 @@ class WatchResult(Contract):
         description="Sampled simulation time since the supplied checkpoint or first sample."
     )
     simulation_overshoot_seconds: float | None = Field(
-        description="Sampled seconds beyond the requested simulation budget, if known."
+        description="Simulation seconds beyond budget at the last sample, excluding any later "
+        "advance before pause. Not the time at which CMO stopped."
     )
     samples: int
     matched: list[Change] = Field(
-        description="Matching state changes only. A message-only match leaves this empty."
+        description="Matching state changes and condition evidence. A message-only match leaves this empty."
     )
     messages: list[WatchMessage] = Field(
         description="Matching native messages only; these can be newer than the last sample."
@@ -98,7 +147,15 @@ class WatchResult(Contract):
     )
     delta: SituationDelta | None
     pause_attempted: bool
-    pause_verified: bool | None
+    pause_verified: bool | None = Field(
+        description="Confirmation of run state only, not freshness of delta at pause."
+    )
+    pause_elapsed_seconds: float | None = Field(
+        description="Wall seconds spent requesting and checking pause, included in elapsed_seconds."
+    )
+    pause_rate_code: int | None = Field(
+        description="Selected CMO speed code at pause verification. Not an elapsed-time multiplier."
+    )
     warnings: list[str]
 
 
@@ -112,7 +169,41 @@ def watch_scope(
     units: list[str] | None,
     conditions: list[WatchCondition],
 ) -> tuple[ObservationArgs, ObservationResult | None]:
-    scope, prior = cache.resolve(cursor, missions, units)
+    summary = any(c.type in _SUMMARY for c in conditions)
+    unit_events = any(c.type.startswith("unit_") for c in conditions)
+    if summary and (units or unit_events):
+        raise BridgeError(
+            ErrorCode.INVALID_ARGUMENT, "Mission summary conditions do not expose individual units"
+        )
+    if summary and cursor is None and missions is None:
+        # A named task should remain observable even beyond the global list cap.
+        # Keep a global baseline if *any* rule needs the whole mission list.
+        relevant = [
+            c.guid
+            for c in conditions
+            if c.type in _SUMMARY or c.type in ("mission_status_changed", "coverage_changed")
+        ]
+        if all(relevant) and not any(
+            c.type in ("mission_added", "mission_removed") for c in conditions
+        ):
+            missions = list(dict.fromkeys(guid for guid in relevant if guid))
+    scope, prior = cache.resolve(cursor, missions, units, summary_only=True if summary else None)
+    if scope.summary_only:
+        if unit_events:
+            raise BridgeError(ErrorCode.INVALID_ARGUMENT, "Use a detail cursor for unit events")
+        if scope.mission_guids and any(
+            c.type in ("mission_added", "mission_removed") for c in conditions
+        ):
+            raise BridgeError(
+                ErrorCode.INVALID_ARGUMENT, "Mission list changes require an unfiltered snapshot"
+            )
+        for c in conditions:
+            if c.type in _SUMMARY or c.type in ("mission_status_changed", "coverage_changed"):
+                if c.guid and scope.mission_guids and c.guid not in scope.mission_guids:
+                    raise BridgeError(
+                        ErrorCode.INVALID_ARGUMENT, "Mission GUID outside snapshot scope"
+                    )
+        return scope, prior
     selected = list(scope.unit_guids)
     focused = list(scope.mission_guids)
     for condition in conditions:
@@ -141,6 +232,136 @@ def watch_scope(
     return cache.resolve(cursor, focused, selected)
 
 
+def _matches_contact(condition: WatchCondition, contact: ObservedContact) -> bool:
+    return (
+        (condition.guid is None or contact.guid == condition.guid)
+        and (condition.posture is None or (contact.posture or "").upper() == condition.posture)
+        and (
+            not condition.contact_type
+            or contact.type.casefold() == condition.contact_type.strip().casefold()
+        )
+    )
+
+
+def _entered(
+    filters: list[WatchCondition], prior: ObservationResult | None, sample: ObservationResult
+) -> list[Change]:
+    """Test each filter's transition, but emit at most one change per track."""
+    if not filters or not prior:
+        return []
+    old = {c.guid: c for c in prior.contacts}
+    full = "contacts" not in prior.truncated + prior.unavailable
+    hits: list[Change] = []
+    for contact in sample.contacts:
+        previous = old.get(contact.guid)
+        if previous is None and not full:
+            continue
+        if not any(
+            _matches_contact(rule, contact)
+            and (previous is None or not _matches_contact(rule, previous))
+            for rule in filters
+        ):
+            continue
+        hits.append(
+            Change(
+                type="contact_entered",
+                guid=contact.guid,
+                name=contact.name,
+                before=previous.model_dump() if previous else {},
+                after=contact.model_dump(),
+            )
+        )
+    return hits
+
+
+class _Signals:
+    """Only this invocation's fresh samples count, never the incoming cursor."""
+
+    def __init__(self, conditions: list[WatchCondition]) -> None:
+        self.conditions = conditions
+        self.contact_filters = [c for c in conditions if c.type == "contact_entered"]
+        self.streaks: dict[tuple[int, str], tuple[int, float, int]] = {}
+        self.unknown: list[str] = []
+
+    def check(self, prior: ObservationResult | None, sample: ObservationResult) -> list[Change]:
+        hits = _entered(self.contact_filters, prior, sample)
+        current: dict[tuple[int, str], tuple[int, float, int]] = {}
+        self.unknown = []
+        for index, c in enumerate(self.conditions):
+            if c.type not in ("coverage_below", "operating_below", "mission_completed"):
+                continue
+            missions = [m for m in sample.missions if not c.guid or m.guid == c.guid]
+            if c.guid and not missions:
+                self.unknown.append(f"Mission not observed: {c.guid}")
+            for mission in missions:
+                guid = mission.guid
+                facts = mission.summary
+                if not facts:
+                    self.unknown.append(f"No summary: {guid}")
+                    continue
+                if c.type == "mission_completed":
+                    if facts.phase == "completed":
+                        hits.append(
+                            Change(
+                                type="mission_completed",
+                                guid=guid,
+                                name=mission.name,
+                                after={"phase": facts.phase},
+                            )
+                        )
+                    elif facts.phase not in ("active", "on_hold", "auto", "none"):
+                        self.unknown.append(f"Unknown planner phase: {guid}")
+                    continue
+
+                # CMO's active flag can stay true after planner completion.
+                # Conversely, ordinary flying missions can report OnHold.
+                if mission.active is False or facts.phase == "completed":
+                    continue
+                minimum = c.minimum
+                metric, value = "operating", facts.operating
+                if c.type == "coverage_below":
+                    if mission.mission_class != "patrol":
+                        if c.guid:
+                            self.unknown.append(f"Coverage requires a patrol: {guid}")
+                        continue
+                    if minimum is None:
+                        minimum = mission.on_station
+                    if minimum == 0:
+                        continue
+                    metric, value = "operating_in_area", facts.operating_in_area
+                now = sample.time_seconds
+                if (
+                    not facts.complete
+                    or facts.operating_unknown
+                    or mission.active is None
+                    or value is None
+                    or minimum is None
+                    or now is None
+                ):
+                    self.unknown.append(f"Cannot evaluate {c.type} for {guid}")
+                    continue
+                if value >= minimum:
+                    continue
+                key = (index, guid)
+                threshold, last, count = self.streaks.get(key, (minimum, now, 0))
+                if not count or threshold != minimum:
+                    count = 1
+                elif now > last:
+                    count += 1
+                current[key] = (minimum, now, count)
+                if count >= (c.consecutive_samples or 2):
+                    hits.append(
+                        Change(
+                            type=c.type,
+                            guid=guid,
+                            name=mission.name,
+                            after={metric: value, "minimum": minimum, "consecutive_samples": count},
+                        )
+                    )
+        self.streaks = current
+        return hits
+
+
 async def watch(
     application: McpApplicationPort,
     cache: Observations,
@@ -160,6 +381,7 @@ async def watch(
     message_filters = [c for c in conditions if c.type == "scenario_message"]
     if message_cursor and not message_filters:
         raise BridgeError(ErrorCode.INVALID_ARGUMENT, "message_cursor requires scenario_message")
+    signals = _Signals(conditions)
     start = monotonic()
     origin = previous
     changes: list[Change] = []
@@ -248,6 +470,8 @@ async def watch(
                 raise
             samples += 1
             fresh = compare(previous, sample) if previous else []
+            seen.extend(signals.check(previous, sample))
+            warnings.extend(signals.unknown)
             if origin is None:
                 origin = sample
             previous = sample
@@ -267,7 +491,7 @@ async def watch(
                 return "matched"
             if simulation_seconds is not None and simulation_seconds >= max_simulation_seconds:
                 return "simulation_limit"
-            if _incomplete(conditions, sample):
+            if signals.unknown or _incomplete(conditions, sample):
                 warnings.append(
                     "A watched section is incomplete; narrow the selection before continuing."
                 )
@@ -292,16 +516,27 @@ async def watch(
         else:
             reason = "read_error"
     attempted = pause_on_match and reason == "matched"
+    pause_elapsed = None
+    pause_rate = None
     if attempted:
+        pause_start = monotonic()
         try:
-            pause = await application.time_set(state="paused")
-            pause_verified = pause.after.state == "paused"
-            dialog = pause.after.dialog
+            pause = await application.pause_for_watch()
+            pause_verified = pause.state == "paused"
+            pause_rate = pause.rate_code
+            dialog = pause.dialog
+            if pause_verified:
+                warnings.append(
+                    "Pause confirmed after the last sample. The snapshot and overshoot stop at "
+                    "that sample; CMO may have advanced further. Check subsequent messages "
+                    "and refresh when running before acting on time-sensitive data."
+                )
         except BridgeError as error:
             pause_verified = False
             if error.details.get("dialog"):
                 dialog = UiDialog.model_validate(error.details["dialog"])
             warnings.append(f"Pause not verified: {error.message}")
+        pause_elapsed = round(monotonic() - pause_start, 3)
     delta = None
     if previous and samples and reason != "session_changed":
         delta = cache.record(
@@ -337,6 +572,8 @@ async def watch(
         delta=delta,
         pause_attempted=attempted,
         pause_verified=pause_verified,
+        pause_elapsed_seconds=pause_elapsed,
+        pause_rate_code=pause_rate,
         warnings=warnings,
     )
 
@@ -348,6 +585,8 @@ def _incomplete(conditions: list[WatchCondition], sample: ObservationResult) -> 
     for condition in conditions:
         kind = condition.type
         if "contact" in kind and "contacts" in sections:
+            return True
+        if kind in _SUMMARY and not condition.guid and "missions" in sections:
             return True
         if (kind.startswith("unit_") or kind == "coverage_changed") and sections.intersection(
             {"missions", "units", "assignments"}

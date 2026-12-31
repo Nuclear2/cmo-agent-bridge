@@ -212,9 +212,9 @@ local function coordinates_of(rps, guids, minimum)
     return coordinates
 end
 
-local function mission_summary(mission, side, point_index, assigned)
+local function mission_summary(mission, side, point_index, assigned, summarize)
     assigned = assigned or safe_get(mission, {"unitlist","UnitList"})
-    local ids = has(assigned) and collect_identifiers(assigned) or nil
+    local ids = has(assigned) and collect_identifiers(assigned, summarize ~= nil) or nil
     local row = Json.object({
         guid=object_guid(mission), name=object_name(mission),
         mission_class=mission_class_values(mission),
@@ -225,6 +225,11 @@ local function mission_summary(mission, side, point_index, assigned)
         local m = BRIDGE.mission_monitor_fields(mission,side,row.mission_class,point_index)
         -- collect_identifiers already sorts the set across successive polls.
         row.assigned_unit_guids = ids or Json.null
+        if summarize then
+            row.on_station = m.on_station
+            local points = row.mission_class ~= "support" and m.reference_point_guids or nil
+            return summarize(row,mission,points)
+        end
         row.flight_size, row.use_flight_size = m.flight_size, m.use_flight_size
         row.minimum_aircraft_required, row.on_station = m.minimum_aircraft_required, m.on_station
         local flights = safe_get(mission,{"flightlist","FlightList","flightList","flights","Flights"})
@@ -281,6 +286,152 @@ local function unit_summary(guid, areas, include_status)
     return row
 end
 
+-- The summary uses the same player and mission selectors as the detail view,
+-- but does not serialize a unit roster or spend the 32-row detail budget.
+local function fuel_band(unit)
+    local fuels = safe_get(unit, {"fuels","Fuels","fuel","Fuel"})
+    if not has(fuels) then return "unknown" end
+    local current, capacity, kind = 0, 0, nil
+    for key, tank in pairs(fuels) do
+        local n = nullable_number(safe_get(tank, {"current","Current","quantity","Quantity"}))
+        local cap = nullable_number(safe_get(tank, {"max","Max","maximum","Maximum"}))
+        local code = safe_get(tank, {"type","Type","type_code","TypeCode"})
+        if not has(code) then code = key end
+        if not has(n) or not has(cap) or n < 0 or cap <= 0 or (kind and kind ~= code) then
+            return "unknown"
+        end
+        current, capacity, kind = current + n, capacity + cap, code
+    end
+    if capacity == 0 then return "unknown" end
+    if current * 4 < capacity then return "below_25" end
+    if current * 2 < capacity then return "from_25_to_50" end
+    return "at_least_50"
+end
+
+local function member_facts(guid)
+    local u = read_unit_by_guid(guid,"Mission snapshot")
+    assert(object_guid(u) == guid, "Unit identity changed")
+    local kind = lower_text(UnitRead.exact_get(u,"type"))
+    assert(kind ~= "", "Missing unit type")
+    if kind == "group" then return {container=true} end
+    local damage = unit_damage_result(u)
+    local ok, band = pcall(fuel_band,u)
+    return {
+        unit=u, group=normalized_object_reference(UnitRead.exact_get(u,"group")),
+        operating=boolean_or(safe_get(u,{"isOperating","isoperating"}),Json.null),
+        status=lower_text(UnitRead.exact_get(u,"unitstate")),
+        condition=lower_text(UnitRead.exact_get(u,"condition")),
+        timer=number_or(UnitRead.exact_get(u,"readytime_v"),0),
+        damage=has(damage) and damage.dp_percent_now or Json.null,
+        fuel=ok and band or "unknown",
+        fuel_state=nullable_text(safe_get(u,{"fuelstate","FuelState"})),
+        weapon_state=nullable_text(safe_get(u,{"weaponstate","WeaponState"})),
+    }
+end
+
+local function increment(histogram, value)
+    local key = has(value) and value or "unknown"
+    histogram[key] = (histogram[key] or 0) + 1
+end
+
+local function add_member(totals, member, area, reasons)
+    totals.observed = totals.observed+1
+    if member.operating == true then
+        totals.operating = totals.operating+1
+        if member.status:match("^rtb") or member.condition == "returning to base" then
+            totals.returning = totals.returning+1
+            reasons[#reasons+1]="rtb"
+        end
+        if has(totals.operating_in_area) then
+            local ok, inside = pcall(function() return member.unit:inArea(area) end)
+            if not ok or type(inside) ~= "boolean" then totals.operating_in_area=Json.null
+            elseif inside then totals.operating_in_area=totals.operating_in_area+1 end
+        end
+    elseif member.operating ~= false then
+        totals.operating_unknown = totals.operating_unknown+1
+        totals.operating_in_area = Json.null
+    end
+    if member.condition=="readying" then totals.readying=totals.readying+1 end
+    if member.timer>0 then totals.ready_timer_positive=totals.ready_timer_positive+1 end
+    if not has(member.damage) then totals.damage_unknown=totals.damage_unknown+1
+    elseif member.damage>0 then
+        totals.damaged=totals.damaged+1
+        reasons[#reasons+1]="damaged"
+    end
+    increment(totals.fuel_percent, member.fuel)
+    increment(totals.fuel_states, member.fuel_state)
+    increment(totals.weapon_states, member.weapon_state)
+    if member.fuel == "below_25" then reasons[#reasons+1]="low_fuel" end
+    for _, key in ipairs({"fuel_state","weapon_state"}) do
+        local label=member[key]
+        if has(label) and lower_text(label) ~= "none" then reasons[#reasons+1]=key end
+    end
+end
+
+-- Cache members for this callback only. The wrapper is needed for inArea
+-- against each mission's own polygon; a group must not become one extra unit.
+local function make_summary(side, result, mark)
+    local own = by_guid(safe_get(side,{"units","Units"}))
+    local cache, attempts = {}, 0
+    result.summary_groups=0
+    local function fetch(guid)
+        if not own[guid] then return nil end
+        if cache[guid] ~= nil then return cache[guid] end
+        if attempts >= 512 then mark(result.truncated,"members"); return nil end
+        attempts=attempts+1
+        local ok, member = pcall(member_facts,guid)
+        cache[guid]=ok and member or false
+        if ok then
+            result.unit_count=result.unit_count+1
+            if member.container then result.summary_groups=result.summary_groups+1 end
+        end
+        return cache[guid]
+    end
+    return function(row, mission, points)
+        local ids = row.assigned_unit_guids
+        local totals = Json.object({
+            phase=BRIDGE.phase_name(safe_get(mission,{"Phase","phase"})),
+            complete=has(ids), observed=0, groups=0, operating=0, operating_unknown=0,
+            operating_in_area=has(points) and #points>=3 and 0 or Json.null,
+            returning=0, readying=0, ready_timer_positive=0, damaged=0, damage_unknown=0,
+            fuel_percent=Json.object({below_25=0,from_25_to_50=0,at_least_50=0,unknown=0}),
+            fuel_states=Json.object(), weapon_states=Json.object(),
+            attention=Json.array(), attention_omitted=0,
+        })
+        local groups, represented, seen = {}, {}, {}
+        for _, guid in ipairs(has(ids) and ids or {}) do
+            local member = fetch(guid)
+            local reasons = Json.array()
+            if seen[guid] then
+                totals.complete=false
+            elseif not member then
+                totals.complete=false
+                if own[guid] then reasons[1]="unavailable" end
+            elseif member.container then
+                totals.groups=totals.groups+1
+                groups[guid]=true
+            else
+                if has(member.group) then represented[member.group]=true end
+                add_member(totals, member, points, reasons)
+            end
+            seen[guid]=true
+            if #reasons > 0 then
+                if #totals.attention < 8 then
+                    table.insert(totals.attention, Json.object({unit_guid=guid,reasons=reasons}))
+                else totals.attention_omitted=totals.attention_omitted+1 end
+            end
+        end
+        for guid in pairs(groups) do if not represented[guid] then totals.complete=false end end
+        if not totals.complete then
+            totals.operating_in_area=Json.null
+            mark(result.unavailable,"assignments")
+        end
+        row.summary=totals
+        row.assigned_unit_guids=nil
+        return row
+    end
+end
+
 function BRIDGE.observe(args, scenario, lineage, run_id)
     local meta, side, selector = identity(scenario,lineage)
     local result = Json.object({
@@ -323,19 +474,29 @@ function BRIDGE.observe(args, scenario, lineage, run_id)
         end
     end
 
-    local append_mission = budget("missions",args.include_contacts and 14000 or 28000)
-    if #args.mission_guids > 0 then
+    local summarize = args.summary_only and make_summary(side,result,mark) or nil
+    local mission_bytes = summarize and 35000 or (args.include_contacts and 14000 or 28000)
+    local append_mission = budget("missions",mission_bytes)
+    if #args.mission_guids > 0 or summarize then
         -- Per-poll only: never mask a changed roster, moving zone or reassignment.
-        local point_index, indexed = {}, {}
-        if #args.mission_guids > 1 then
+        local point_index, indexed, focus = {}, {}, args.mission_guids
+        if #focus ~= 1 then
             local ok, list = pcall(ScenEdit_GetMissions, selector)
             if ok and has(list) then
+                local all = #focus == 0
+                if all then focus={} end
                 for _, mission in ipairs(collect(list)) do
-                    indexed[lower_text(object_guid(mission))] = mission
+                    local id = type(mission)=="string" and mission or object_guid(mission)
+                    if id ~= "" then
+                        indexed[lower_text(id)] = mission
+                        if all then focus[#focus+1] = id end
+                    elseif all then mark(result.unavailable,"missions") end
                 end
-            end
+                if all then table.sort(focus) end
+            elseif #focus == 0 then mark(result.unavailable,"missions") end
         end
-        for _, guid in ipairs(args.mission_guids) do
+        for i, guid in ipairs(focus) do
+            if i>24 then mark(result.truncated,"missions"); break end
             local ok, row, points = pcall(function()
                 local mission = indexed[lower_text(guid)]
                 -- Older builds may enumerate only IDs or thin objects.
@@ -344,13 +505,13 @@ function BRIDGE.observe(args, scenario, lineage, run_id)
                     mission = BRIDGE.require_side_mission_guid(selector,guid,"observation")
                     assigned = nil
                 end
-                return mission_summary(mission,side,point_index,assigned)
+                return mission_summary(mission,side,point_index,assigned,summarize)
             end)
             if not ok then
                 table.insert(result.missing_mission_guids,guid)
                 mark(result.unavailable,"missions")
             elseif not append_mission(row) then break
-            else
+            elseif not summarize then
                 areas[row.guid] = points
                 if has(row.assigned_unit_guids) then
                     for _, u in ipairs(row.assigned_unit_guids) do requested[u]=true end
@@ -384,6 +545,7 @@ function BRIDGE.observe(args, scenario, lineage, run_id)
             end
         else mark(result.unavailable,"contacts") end
     end
+    if summarize then return result end
     -- Explicit focus wins over incidental members of a large mission. Use the
     -- same order in a baseline, a comparison and a watch, even when truncated.
     local ids, members = {}, {}

@@ -55,7 +55,7 @@ local function unit_for(guid)
 end
 
 local phase_values = {auto=0, completed=10, active=20, on_hold=30, none=9999}
-local function phase_name(raw)
+function BRIDGE.phase_name(raw)
     local number = nullable_enum_integer(raw)
     local text = lower_text(raw):gsub("[^a-z]", "")
     for name, value in pairs(phase_values) do
@@ -80,7 +80,7 @@ end
 -- Field order matters: store a condition before enabling it.
 local mission_fields = {
     {"operation_name", "OperationName", nullable_text},
-    {"phase", "Phase", phase_name, function(v) return phase_values[v] end},
+    {"phase", "Phase", BRIDGE.phase_name, function(v) return phase_values[v] end},
     {"priority_weight", "PriorityWeight", nullable_integer},
     {"start_offset_seconds", "MissionStartTrigger_Time", nullable_integer},
     {"start_time_enabled", "MissionStartTrigger_Time_Enabled", nullable_boolean},

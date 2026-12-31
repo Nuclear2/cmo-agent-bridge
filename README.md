@@ -12,7 +12,7 @@
 
 ![CMO Agent Bridge：在 Windows 上连接 Agent 与 Command: Modern Operations](docs/assets/cmo-agent-bridge-cover.png)
 
-[下载 v0.12.0](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.12.0) ·
+[下载 v0.13.0](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.13.0) ·
 [快速上手](docs/quickstart.md) ·
 [各框架安装](docs/frameworks/README.md) ·
 [CMO Lua API](https://commandlua.github.io/)
@@ -34,10 +34,14 @@ ROE、时间限制与胜负标准，再开始态势评估和部署；其他阵�
 单位深读战备、载荷和库存。这样既能看清数百个单位的整体编成，也不会把时间和上下文浪费在无关
 单位的完整字段上。
 
-> **v0.12.0 预览版。** 一次态势查询就能带回多架飞机的余油、整备和升空时间。
-> [查看实测结果和已知限制](docs/validation-0.12.0.md)。
+> **v0.13.0 预览版。** 一次看完多支任务的出动和在区情况。还可以让 Agent 留意新出现的敌机、
+> 持续缺员的巡逻区，或者某项任务的完成状态。
+> [查看实测结果和已知限制](docs/validation-0.13.0.md)。
 
 ## 你可以直接这样说
+
+> 看看我方几支巡逻队各有多少架在区，哪些正在返航。接下来如果有新识别的敌机，
+> 或者同一支巡逻队连续两次低于在站要求，就停下来告诉我。最多观察两小时想定时间。
 
 > 先读这个想定文件，列出我方任务、基地、已分配的兵力和可用的参考点，拟一份开局方案。
 > 游戏先别动。
@@ -91,7 +95,7 @@ uv --version
 $installer = Join-Path $env:TEMP "install-codex-desktop.ps1"
 Invoke-WebRequest `
   -UseBasicParsing `
-  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.12.0/install-codex-desktop.ps1" `
+  -Uri "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.13.0/install-codex-desktop.ps1" `
   -OutFile $installer
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
 ```
@@ -143,7 +147,7 @@ OpenCode、Cursor、Qoder 和通用 MCP 客户端的配置见[各框架安装](d
 插件仍固定使用同版本 wheel：
 
 ```powershell
-$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.12.0/cmo_agent_bridge-0.12.0-py3-none-any.whl"
+$wheel = "https://github.com/Nuclear2/cmo-agent-bridge/releases/download/v0.13.0/cmo_agent_bridge-0.13.0-py3-none-any.whl"
 ```
 
 升级已有安装时，先用旧/当前版本确认 `cmo_queue_status` 中 `queued=0`、`active=0`，并让 worker
@@ -259,7 +263,12 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 由 CMO 在一次轮询里建区、建任务、设置参数和分配单位。默认保持未激活。中途出错会停在具体步骤，
 已经完成的修改可能保留，先查回执再补缺。
 
-用 `cmo_mission_execution_get` 查看执行进度。比如一支四机编队起飞，CMO 可能同时列出
+同时盯几项任务，先用 `cmo_mission_snapshot`。一次游戏轮询会带回各任务的已分配、出动、
+在区、返航、整备、油量分布和受损情况。比如四架在区、两架返航时，先看这两架的 ID，
+再按需查它们的详细状态。全局最多看 24 项任务、512 个不同的成员条目（含编队），
+还受回包大小限制。遇到不完整的结果，可以点名最多 8 项任务重查。
+
+用 `cmo_mission_execution_get` 查看单项任务的执行明细。比如一支四机编队起飞，CMO 可能同时列出
 4 架飞机和 1 个编队。报告会把编队单列，并区分已分配、已出动、正在区域内的数量。
 支援任务沿航线飞行。对照 `mission.track` 中依次排列的参考点和飞机的实际位置就能看进度；
 这类任务的 `operating_in_area` 为空，不能据此判断无人值守。
@@ -268,8 +277,12 @@ return ScenEdit_RunScript('CMOAgentBridge/on_scenario_ended.lua')
 CMO 也可能在推演继续后恢复计划航线。Agent 会对照飞行计划、实际航点和航向来判断改航是否生效。
 
 想知道「刚才发生了什么」，让 Agent 在操作前用 `cmo_situation_delta` 记一个检查点，事后用
-同一个游标比较。想等到出现某种变化再看，则用 `cmo_watch`。它只在这次调用期间采样，默认不会
+同一个游标比较。想等到出现某种变化再看，则用 `cmo_watch`。传入任务快照的游标后，可以等到
+新接触符合指定类型和立场、同一支巡逻队持续低于在站要求，或指定任务进入 Completed 阶段。
+任务暂时停用和任务完成是两种状态。已完成的任务不再报缺员。一次监视最多等待 90 秒现实时间，默认不会
 暂停或改变倍速。高倍速下可能跨过指定时刻，短暂变化也可能落在两次采样之间。
+即便命中后成功暂停，游戏也可能比最后一份快照又往前走了几分钟。超时量只算到采样时刻；
+这时可以先看后续日志，恢复推演时再用 1 倍速更新态势。
 按关键词等消息时，`message_cursor` 会越过不匹配的记录。想留着复盘，用
 `log_replay_cursor` 从本次观察的起点回读，或提前保存原生日志的游标。
 [调用示例](plugins/cmo-agent-bridge/skills/operate-cmo/references/mission-workflows.md)
@@ -399,6 +412,7 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 - [安装、升级与卸载](docs/installation.md)
 - [各 Agent 框架配置](docs/frameworks/README.md)
 - [地形采样：单点与批量查询](docs/spatial-queries.md)
+- [0.13.0 实机验证](docs/validation-0.13.0.md)
 - [0.12.0 实机验证](docs/validation-0.12.0.md)
 - [0.11.1 实机验证](docs/validation-0.11.1.md)
 - [0.11.0 实机验证](docs/validation-0.11.0.md)
@@ -412,8 +426,8 @@ bridge 以本地 `stdio` 进程运行。Agent、Python 进程和 CMO Lua 运行�
 
 ## 项目状态
 
-- 当前版本：[`v0.12.0 Preview`](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.12.0)
-- 已验证环境：Windows；0.12.0 在 CMO Build 1900.27 测试，历史版本也测试过 Build 1868
+- 当前版本：[`v0.13.0 Preview`](https://github.com/Nuclear2/cmo-agent-bridge/releases/tag/v0.13.0)
+- 已验证环境：Windows；0.13.0 在 CMO Build 1900.27 测试，历史版本也测试过 Build 1868
 - Python：3.12，由 `uv` 隔离管理
 - 许可证：[MIT](LICENSE)
 

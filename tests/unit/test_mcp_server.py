@@ -288,6 +288,9 @@ class _FakeApplication:
     async def time_get_state(self) -> McpTimeState:
         return self.time_state
 
+    async def pause_for_watch(self) -> McpTimeState:
+        return (await self.time_set(state="paused")).after
+
     async def dialog_acknowledge(self, dialog_id: str) -> DialogAcknowledgement:
         dialog = self.time_state.dialog
         assert dialog and dialog.id == dialog_id
@@ -932,7 +935,8 @@ def _contact_detail_result() -> dict[str, JsonValue]:
                 "detect_sensor_guid": "SENSOR-1",
                 "age_seconds": 5.0,
                 "range_nm": 80.0,
-            }
+            },
+            {"detector_guid": "FORMER-UNIT?", "age_seconds": 62.0},
         ],
         "potential_matches": [
             {
@@ -1247,6 +1251,7 @@ async def test_server_exposes_local_tools_with_operation_annotations() -> None:
         "cmo_plan_preview",
         "cmo_plan_apply",
         "cmo_mission_execution_get",
+        "cmo_mission_snapshot",
         "cmo_situation_delta",
         "cmo_watch",
         "cmo_end_capture_ensure",
@@ -1643,7 +1648,29 @@ async def test_final_campaign_contract_is_reflected_in_mcp_input_schemas() -> No
             for branch in cast(list[JsonValue], doctrine_value["anyOf"])
         )
 
+    for tool_name in (
+        "cmo_side_losses_get",
+        "cmo_unit_list",
+        "cmo_unit_catalog",
+        "cmo_unit_overview",
+        "cmo_contact_list",
+        "cmo_contact_get",
+        "cmo_mission_list",
+        "cmo_mission_get",
+        "cmo_reference_point_list",
+    ):
+        for field_name in ("side_guid", "side_name"):
+            assert "exactly one of side_guid or side_name" in str(
+                property_schema(tool_name, field_name)["description"]
+            )
+    for tool_name in ("cmo_unit_get", "cmo_special_action_list"):
+        assert "exactly one of side_guid or side_name" not in str(
+            property_schema(tool_name, "side_guid").get("description", "")
+        )
+
     contact_type = enum_branch("cmo_contact_list", "contact_type")
+    detection_help = tools_by_name["cmo_contact_get"].description or ""
+    assert "detector_guid" in detection_help and "historical" in detection_help
     assert "Air" in cast(list[JsonValue], contact_type["enum"])
     assert "ActivationPoint" in cast(list[JsonValue], contact_type["enum"])
     mission_class = enum_branch("cmo_mission_list", "mission_class")

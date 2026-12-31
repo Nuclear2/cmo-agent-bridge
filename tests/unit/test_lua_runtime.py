@@ -3087,6 +3087,134 @@ def test_multi_mission_observation_falls_back_only_for_thin_or_missing_wrappers(
     assert len(run.api_calls["get_mission"]) == 2
 
 
+def test_mission_snapshot_exceeds_detail_page_and_reuses_members_across_missions() -> None:
+    run = _run_lua(
+        "observation.get",
+        {"mission_guids": ["MISSION-BLUE-1", "MISSION-BLUE-2"], "summary_only": True},
+        large_unit_count=64,
+        fixture_script="""
+        local a = ScenEdit_GetMission("SIDE-BLUE","MISSION-BLUE-1")
+        local b = ScenEdit_GetMission("SIDE-BLUE","MISSION-BLUE-2")
+        a.unitlist, b.unitlist, a.Phase = {}, {}, 10
+        for i=0,63 do
+            local id = string.format("UNIT-BLUE-%04d",i)
+            table.insert(a.unitlist,id)
+            if i < 12 then table.insert(b.unitlist,id) end
+        end
+        """,
+    )
+    data = cast(dict[str, Any], run.result)
+    assert len(run.api_calls["get_unit"]) == 64
+    assert not data["units"] and not data["truncated"]
+    assert data["unit_count"] == 64
+    a, b = data["missions"]
+    assert a["summary"]["observed"] == 64 and a["summary"]["phase"] == "completed"
+    assert b["summary"]["observed"] == 12
+    assert not a.get("assigned_unit_guids")
+
+
+def test_mission_snapshot_groups_fuel_bands_damage_and_real_area_membership() -> None:
+    run = _run_lua(
+        "observation.get",
+        {"mission_guids": ["MISSION-BLUE-1"], "summary_only": True},
+        large_unit_count=5,
+        fixture_script="""
+        local blue = VP_GetSides()[2]
+        blue.rps = {
+            {guid="A",name="A",latitude=10,longitude=20},
+            {guid="B",name="B",latitude=11,longitude=20},
+            {guid="C",name="C",latitude=11,longitude=21}
+        }
+        local m = ScenEdit_GetMission("SIDE-BLUE","MISSION-BLUE-1")
+        m.patrolmission.PatrolZone = {"A","B","C"}
+        m.unitlist = {}
+        for i=0,4 do table.insert(m.unitlist,string.format("UNIT-BLUE-%04d",i)) end
+        local get = ScenEdit_GetUnit
+        ScenEdit_GetUnit = function(selector)
+            local u = get(selector)
+            local n = tonumber(u.guid:sub(-1))
+            u.type = n == 0 and "Group" or "Aircraft"
+            u.group = n == 1 and {guid=m.unitlist[1]} or nil
+            u.damage = {DP_PERCENT_NOW=n == 1 and 9 or 0}
+            u.isOperating = n <= 2
+            u.unitstate = n == 1 and "Engaged" or "RTB"
+            u.condition = n == 3 and "Readying" or "Other"
+            u.readytime_v = n == 3 and 12 or 0
+            u.fuelstate, u.weaponstate = "None", n == 1 and "Winchester" or "None"
+            u.fuels = {{current=n*25,max=100,type="Jet"}}
+            if n == 1 then table.insert(u.fuels,{current=0,max=50,type="Jet"}) end
+            if n == 2 then table.insert(u.fuels,{current=10,max=20,type="Other"}) end
+            if n == 4 then u.fuels[1].current=25 end
+            function u:inArea(area) return #area == 3 and n == 1 end
+            return u
+        end
+        """,
+    )
+    data = cast(dict[str, Any], run.result)
+    assert data["summary_groups"] == 1 and data["unit_count"] == 5
+    stats = data["missions"][0]["summary"]
+    assert stats["complete"] and stats["observed"] == 4 and stats["groups"] == 1
+    assert stats["operating"] == 2 and stats["operating_in_area"] == 1
+    assert stats["readying"] == stats["ready_timer_positive"] == 1
+    assert stats["returning"] == stats["damaged"] == 1
+    assert stats["fuel_percent"] == {
+        "below_25": 1,
+        "from_25_to_50": 1,
+        "at_least_50": 1,
+        "unknown": 1,
+    }
+    assert stats["weapon_states"] == {"None": 3, "Winchester": 1}
+    assert stats["attention"] == [
+        {"unit_guid": "UNIT-BLUE-0001", "reasons": ["damaged", "low_fuel", "weapon_state"]},
+        {"unit_guid": "UNIT-BLUE-0002", "reasons": ["rtb"]},
+    ]
+
+
+def test_mission_snapshot_distinguishes_incomplete_roster_from_empty() -> None:
+    run = _run_lua(
+        "observation.get",
+        {"summary_only": True},
+        fixture_script="""
+        local a = ScenEdit_GetMission("SIDE-BLUE","MISSION-BLUE-1")
+        local b = ScenEdit_GetMission("SIDE-BLUE","MISSION-BLUE-2")
+        local c = ScenEdit_GetMission("SIDE-BLUE","MISSION-BLUE-0")
+        a.unitlist, b.unitlist, c.unitlist = {"UNIT-RED-1"}, {}, {{}}
+        """,
+    )
+    data = cast(dict[str, Any], run.result)
+    assert not run.api_calls["get_unit"] and len(run.api_calls["get_missions"]) == 1
+    assert "assignments" in data["unavailable"]
+    malformed, foreign, empty = [m["summary"] for m in data["missions"]]
+    assert not foreign["complete"] and not malformed["complete"]
+    assert empty["complete"] and empty["observed"] == 0
+    assert not foreign["attention"]
+
+
+def test_mission_snapshot_marks_oversize_roster_and_bounds_attention() -> None:
+    run = _run_lua(
+        "observation.get",
+        {"mission_guids": ["MISSION-BLUE-1"], "summary_only": True},
+        large_unit_count=513,
+        fixture_script="""
+        local m = ScenEdit_GetMission("SIDE-BLUE","MISSION-BLUE-1")
+        m.unitlist = {}
+        for i=0,512 do table.insert(m.unitlist,string.format("UNIT-BLUE-%04d",i)) end
+        local get = ScenEdit_GetUnit
+        ScenEdit_GetUnit = function(s)
+            local u = get(s)
+            u.damage = {DP_PERCENT_NOW=1}
+            return u
+        end
+        """,
+    )
+    data = cast(dict[str, Any], run.result)
+    stats = data["missions"][0]["summary"]
+    assert len(run.api_calls["get_unit"]) == stats["observed"] == 512
+    assert not stats["complete"] and stats["operating_in_area"] is None
+    assert data["truncated"] == ["members"] and "assignments" in data["unavailable"]
+    assert len(stats["attention"]) == 8 and stats["attention_omitted"] == 505
+
+
 def test_observation_baseline_does_not_scan_unit_wrappers() -> None:
     run = _run_lua("observation.get", {}, large_unit_count=425)
     result = cast(dict[str, Any], run.result)

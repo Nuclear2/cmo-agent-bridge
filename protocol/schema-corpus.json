@@ -444,6 +444,7 @@
         "mission_guids": [
           "M-1"
         ],
+        "summary_only": false,
         "unit_guids": [
           "UNIT-1"
         ],
@@ -6883,5 +6884,5 @@
       }
     }
   ],
-  "manifest_sha256": "073a1d5f4072e57d55445560338ea9c6c9090110eaaee2f9e5bff398a33fdd4e"
+  "manifest_sha256": "2332428ce80c566ca2af32143daae052d2442ad236e0286782638d4c011e6370"
 }

@@ -215,6 +215,8 @@ class McpApplicationPort(ApplicationPort, Protocol):
 
     async def time_get_state(self) -> McpTimeState: ...
 
+    async def pause_for_watch(self) -> McpTimeState: ...
+
     async def dialog_acknowledge(self, dialog_id: str) -> DialogAcknowledgement: ...
 
     async def time_set(
@@ -235,6 +237,10 @@ class McpApplicationPort(ApplicationPort, Protocol):
 
 
 ResultModelT = TypeVar("ResultModelT", bound=BaseModel)
+SideChoice = Annotated[
+    str | None,
+    Field(description="Supply exactly one of side_guid or side_name. Prefer the live side GUID."),
+]
 
 
 def _read_only_annotations() -> ToolAnnotations:
@@ -1011,6 +1017,12 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
             raise _protocol_tool_error("observation.get") from exc
         if scope.include_unit_status and any(unit.status is None for unit in sample.units):
             raise _protocol_tool_error("observation.get")
+        if scope.summary_only and (
+            sample.summary_groups is None
+            or sample.units
+            or any(mission.summary is None for mission in sample.missions)
+        ):
+            raise _protocol_tool_error("observation.get")
         return sample
 
     async def mission_execution_get(
@@ -1046,6 +1058,38 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         structured_output=True,
     )
 
+    async def mission_snapshot(
+        mission_guids: Annotated[
+            list[Id] | None,
+            Field(max_length=8, description="Up to 8 player missions. Omit for all (up to 24)."),
+        ] = None,
+        cursor: str | None = None,
+        limit: Annotated[int, Field(ge=1, le=300, description="Max changes, not members.")] = 100,
+    ) -> SituationDelta:
+        try:
+            scope, prior = observations.resolve(cursor, mission_guids, None, summary_only=True)
+            return observations.record(scope, prior, await read_sample(scope), limit=limit)
+        except BridgeError as exc:
+            raise _bridge_tool_error(exc) from exc
+
+    server.add_tool(
+        mission_snapshot,
+        name="cmo_mission_snapshot",
+        title="Summarize player missions and contacts in one CMO poll",
+        description=(
+            "Use for multi-mission supervision instead of sequential unit pages. One sampled time; "
+            "mission_summaries exclude groups, with operating, in-area, RTB, readiness, damage, "
+            "fuel bands, weapon state labels (not ammo counts) and up to 8 attention unit IDs each. "
+            "units_seen counts distinct observed members across missions. Up to 512 member lookups "
+            "including groups, subject to payload budget. Check complete, truncated and unavailable; "
+            "unknown is not zero. First call is a baseline. Pass cursor to this tool for changes "
+            "or cmo_watch for coverage_below, operating_below, mission_completed and contact_entered. "
+            "Use a separate cmo_situation_delta for individual units."
+        ),
+        annotations=_read_only_annotations(),
+        structured_output=True,
+    )
+
     async def situation_delta(
         cursor: str | None = None,
         mission_guids: Annotated[list[Id] | None, Field(max_length=8)] = None,
@@ -1064,7 +1108,9 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         ] = False,
     ) -> SituationDelta:
         try:
-            scope, prior = observations.resolve(cursor, mission_guids, unit_guids)
+            scope, prior = observations.resolve(
+                cursor, mission_guids, unit_guids, summary_only=False
+            )
             # Projection is per call. A cursor (including a watch) retains only the filters.
             sample = await read_sample(
                 scope.model_copy(update={"include_unit_status": include_unit_status})
@@ -1083,6 +1129,7 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
             "First call starts a live baseline. Reuse its cursor with unchanged or omitted filters. "
             "Default: player contacts, score and mission list. Supply mission_guids for mission "
             "progress and assigned units. Explicit unit_guids are sampled first (32 units total). "
+            "For full rosters across missions prefer cmo_mission_snapshot summaries. "
             "Check omitted_unit_guids for overflow. Changes are discrete events, not motion or fuel burn. "
             "Use include_unit_status=true for a snapshot alongside changes instead of a second batch. "
             "Retains last 32 checkpoints per MCP server. Check truncated/unavailable before "
@@ -1134,7 +1181,13 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         name="cmo_watch",
         title="Watch for player-visible changes in a running scenario",
         description=(
-            "Bounded, sampled OR watch. Use cmo_situation_delta.cursor or start a new baseline; "
+            "Bounded OR watch. Use cmo_mission_snapshot.cursor or omit cursor for summary conditions: "
+            "coverage_below (active patrol, default on_station), operating_below (minimum required), "
+            "mission_completed (specific guid, observed planner Completed even at first sample). "
+            "Thresholds count consecutive fresh samples per active mission, excluding Completed "
+            "even if active is still true. contact_entered with "
+            "contact_type='Air', posture='H' matches new or reclassified tracks after baseline. "
+            "Use a separate cmo_situation_delta.cursor or fresh watch for unit events; "
             "specify own units or missions for unit events. Uses separate native log cursor for "
             "scenario_message (all new player/unscoped messages or contains text). Stops on "
             "pause, modal, end report, wall or simulation limit. Check matched for state changes, "
@@ -1142,7 +1195,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
             "use log_replay_cursor with cmo_message_log_read for unfiltered replay. "
             "Simulation budget runs from the checkpoint; sampling may overshoot or miss transients. "
             "Never resumes or changes speed. Only pause_on_match=true requests pause after an "
-            "observed match; check pause_verified. No background worker after return."
+            "observed match; pause_verified confirms state, not snapshot freshness. Overshoot "
+            "ends at the last sample, before pause. No background worker after return."
         ),
         annotations=_non_idempotent_mutation_annotations(),
         structured_output=True,
@@ -1290,8 +1344,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
     )
 
     async def side_losses_get(
-        side_guid: str | None = None,
-        side_name: str | None = None,
+        side_guid: SideChoice = None,
+        side_name: SideChoice = None,
     ) -> SideLossesResult:
         return await _invoke(
             application,
@@ -1336,8 +1390,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
     )
 
     async def unit_list(
-        side_guid: str | None = None,
-        side_name: str | None = None,
+        side_guid: SideChoice = None,
+        side_name: SideChoice = None,
         page_size: Annotated[int, Field(ge=1, le=500)] = 100,
         cursor: str | None = None,
         unit_type: UnitTypeFilter | None = None,
@@ -1372,8 +1426,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
     )
 
     async def unit_catalog(
-        side_guid: str | None = None,
-        side_name: str | None = None,
+        side_guid: SideChoice = None,
+        side_name: SideChoice = None,
         page_size: Annotated[int, Field(ge=1, le=500)] = 500,
         cursor: str | None = None,
         unit_type: UnitTypeFilter | None = None,
@@ -1407,8 +1461,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
     )
 
     async def unit_overview(
-        side_guid: str | None = None,
-        side_name: str | None = None,
+        side_guid: SideChoice = None,
+        side_name: SideChoice = None,
         page_size: Annotated[
             int,
             Field(
@@ -2072,8 +2126,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
     )
 
     async def contact_list(
-        side_guid: str | None = None,
-        side_name: str | None = None,
+        side_guid: SideChoice = None,
+        side_name: SideChoice = None,
         page_size: Annotated[int, Field(ge=1, le=500)] = 100,
         cursor: str | None = None,
         contact_type: ContactType | None = None,
@@ -2104,8 +2158,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
 
     async def contact_get(
         contact_guid: Annotated[str, Field(min_length=1)],
-        side_guid: str | None = None,
-        side_name: str | None = None,
+        side_guid: SideChoice = None,
+        side_name: SideChoice = None,
     ) -> ContactDetailResult:
         return await _invoke(
             application,
@@ -2124,7 +2178,9 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
         title="Get detailed CMO contact",
         description=(
             "Return bounded intelligence detail for one contact as observed by exactly one side, "
-            "including uncertainty, detections, emissions, BDA, and combat relationships."
+            "including uncertainty, detections, emissions, BDA, and combat relationships. "
+            "last_detections[].detector_guid is a raw historical reference and may end in '?'. "
+            "Do not strip markers or assume the detector is still present; use current roster IDs."
         ),
         annotations=_read_only_annotations(),
         structured_output=True,
@@ -2181,8 +2237,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
     )
 
     async def mission_list(
-        side_guid: str | None = None,
-        side_name: str | None = None,
+        side_guid: SideChoice = None,
+        side_name: SideChoice = None,
         page_size: Annotated[int, Field(ge=1, le=500)] = 8,
         cursor: str | None = None,
         mission_class: MissionResultClass | None = None,
@@ -2217,8 +2273,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
     )
 
     async def mission_get(
-        side_guid: str | None = None,
-        side_name: str | None = None,
+        side_guid: SideChoice = None,
+        side_name: SideChoice = None,
         mission_guid: str | None = None,
         mission_name: str | None = None,
     ) -> MissionResult:
@@ -2244,8 +2300,8 @@ def create_mcp_server(application: McpApplicationPort) -> FastMCP[None]:
     )
 
     async def reference_point_list(
-        side_guid: str | None = None,
-        side_name: str | None = None,
+        side_guid: SideChoice = None,
+        side_name: SideChoice = None,
         page_size: Annotated[int, Field(ge=1, le=500)] = 100,
         cursor: str | None = None,
     ) -> PagedResult[ReferencePointResult]:

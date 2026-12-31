@@ -2,7 +2,7 @@
 
 from typing import Final
 
-MANIFEST_SHA256: Final = "073a1d5f4072e57d55445560338ea9c6c9090110eaaee2f9e5bff398a33fdd4e"
+MANIFEST_SHA256: Final = "2332428ce80c566ca2af32143daae052d2442ad236e0286782638d4c011e6370"
 OPERATIONS: Final[tuple[dict[str, object], ...]] = ({'arguments_ast': {'no_extra_fields': True,
                     'properties': {'accept_lineage_id': {'nullable': True, 'type': 'uuid'},
                                    'activation_candidate': {'type': 'uuid'}},
@@ -143,6 +143,7 @@ OPERATIONS: Final[tuple[dict[str, object], ...]] = ({'arguments_ast': {'no_extra
                                                      'max_items': 8,
                                                      'type': 'array',
                                                      'unique_items': True},
+                                   'summary_only': {'type': 'boolean'},
                                    'unit_guids': {'items': {'max_length': 96,
                                                             'min_length': 1,
                                                             'type': 'string'},
